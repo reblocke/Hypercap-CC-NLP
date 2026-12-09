@@ -105,6 +105,7 @@ HELPER_FUNCTIONS = [
     "format_median_iqr",
 ]
 HELPER_CONSTANTS = {
+    "SUBMISSION_COLUMNS",
     "RFV_UNCODABLE_LABEL",
     "RFV_CANONICAL_LABELS",
     "RFV_GROUP_ORDER",
@@ -527,19 +528,19 @@ def test_submission_workbook_copies_only_selected_aggregate_sheets(tmp_path: Pat
     destination = tmp_path / "methods.xlsx"
     workbook = Workbook()
     scores = workbook.active
-    scores.title = "Performance"
-    scores.append(["category", "precision", "recall"])
+    scores.title = "normalization_resources"
+    scores.append(["resource", "count", "notes"])
     scores.append(["Respiratory", 0.625, None])
     scores.append(["Digestive", None, 0])
     workbook.create_sheet("Private alignments").append(["annotation_row_id", "text"])
     workbook.save(source)
 
-    HELPERS["copy_aggregate_sheets"](source, destination, ["Performance"])
+    HELPERS["copy_aggregate_sheets"](source, destination, ["normalization_resources"])
     with destination.open("rb") as stream:
         submitted = load_workbook(stream, read_only=True)
-        assert submitted.sheetnames == ["Performance"]
-        assert list(submitted["Performance"].values) == [
-            ("category", "precision", "recall"),
+        assert submitted.sheetnames == ["normalization_resources"]
+        assert list(submitted["normalization_resources"].values) == [
+            ("resource", "count", "notes"),
             ("Respiratory", 0.625, None),
             ("Digestive", None, 0),
         ]
@@ -548,7 +549,7 @@ def test_submission_workbook_copies_only_selected_aggregate_sheets(tmp_path: Pat
     for sheet in ("Missing sheet", "Private alignments"):
         rejected = tmp_path / f"{sheet}.xlsx"
         with pytest.raises((ValueError, KeyError)):
-            HELPERS["copy_aggregate_sheets"](source, rejected, ["Performance", sheet])
+            HELPERS["copy_aggregate_sheets"](source, rejected, ["normalization_resources", sheet])
         assert not rejected.exists()
 
 

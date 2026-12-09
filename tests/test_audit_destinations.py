@@ -124,3 +124,20 @@ def test_audit_binds_nested_make_and_records_stage_destinations(audit_checkout, 
         assert len(historical) == 1
         assert Path(historical[0][2]) == snapshot / "Results/2026-08-25"
     assert inventory(snapshot) == before
+
+
+@pytest.mark.parametrize("entry", ["make", "python"])
+@pytest.mark.parametrize("stage", ["cohort", "classifier", "analysis"])
+def test_receipt_alone_reserves_its_date(audit_checkout, entry, stage):
+    work, _, env = audit_checkout
+    path = work / HANDOFF.parent / "prior runs" / f"{DATE} {stage}_run_manifest.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"original producer receipt")
+    failed = invoke(work, env, entry)
+    assert failed.returncode != 0 and path.name in failed.stderr
+    assert not (work / "calls.jsonl").exists()
+    assert not (work / "Results" / DATE).exists()
+    assert path.read_bytes() == b"original producer receipt"
+    invoke(work, {**env, "RESULTS_DATE": "2002-03-05"}, entry)
+    assert (work / "calls.jsonl").exists()
+    assert path.read_bytes() == b"original producer receipt"
