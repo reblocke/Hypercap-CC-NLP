@@ -18,7 +18,7 @@ The most recent [working manuscript](../working-drafts/README.md) is dated Septe
 | Exhibit or claim | Source in dated results |
 |---|---|
 | S1, RFV prevalence by acidemia timing | `Figure S1.pdf` and `Figure S1.xlsx`, including exclusions for missing pH timing |
-| S2–S5, first-priority RFV by ascertainment indicator, age, pH severity and acidemia timing, respectively | `Figure S2.pdf` through `Figure S5.pdf`; `Sensitivity_Primary_Label_Table_2.xlsx` gives the overall first-priority table |
+| S2–S5, first-priority RFV by ascertainment indicator, age, pH severity and acidemia timing, respectively | The analysis renders the four profiles directly from admission-level first-priority assignments in `Figure S2.pdf` through `Figure S5.pdf`. `Sensitivity_Primary_Label_Table_2.xlsx` gives the overall first-priority table |
 | S6, overlap across ABG, VBG, ICD and unknown-source gas | `Figure S6.pdf`, `Figure S6.xlsx`; `Ascertainment_Overlap_Intersections.xlsx` also supplies the historical numeric audit |
 | S7, time to the first qualifying gas, and S8, ICD recognition by qualifying PCO2 | `Figure S7.pdf`, `Figure S7.xlsx`, `Figure S8.pdf`, `Figure S8.xlsx` |
 | S9, RFV prevalence by bicarbonate alone | `Figure S9.pdf`, `Figure S9.xlsx`; `Supplementary_Table_Acid_Base_Source_Missingness.xlsx` records source availability and band definitions |

@@ -7552,19 +7552,15 @@ FROM flags
 try:
     vent_chart = run_sql_bq(sql("vent_chart_sql"), {"hadms": hadm_list})
 except Exception as e:
-    print("WARNING: vent chart extraction failed; falling back to ICD-only vent timing.", e)
-    vent_chart = pd.DataFrame(columns=["hadm_id", "niv_chart_flag", "imv_chart_flag", "first_niv_time", "first_imv_time"])
+    raise RuntimeError("Legacy ventilation comparator extraction failed; timing uncertainty cannot be assessed.") from e
 ```
 
 ```{python}
 #| label: mimiciv-hypercap-ext-cohort-cell-016
 # Purpose: Derive respiratory support flags and timing fields for IMV/NIV exposure.
 
-# If your existing ICD-only result is called `vent`, rename for clarity:
-vent_proc = vent.copy()
-
-# Outer merge so we keep hadm_ids that appear in only one source
-vent_combined = vent_proc.merge(vent_chart, on="hadm_id", how="outer")
+# Keep the code-level vent_proc records for source verification.
+vent_combined = vent.merge(vent_chart, on="hadm_id", how="outer")
 
 # Fill missing with 0 before taking maxima
 for c in ["imv_flag","niv_flag","any_vent_flag","imv_chart_flag","niv_chart_flag"]:
