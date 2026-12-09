@@ -1,5 +1,11 @@
 # Decisions
 
+## 2026-12-09 — Post-preprint presentation and validation analyses
+
+The corrected parent is `d9724652a80144eae8c282c972d550c37ce46028`, results label `2026-12-09`. The early-gas population includes admissions with known qualifying-gas timing and indeterminate IMV order. The two no-prior populations use the validated strict IMV classification. A clinical reason for visit is any codable nonadministrative category, including treatment, screening and prevention. The combined sensitivity is descriptive. The independent adjudicated sample was drawn uniformly from patients with an eligible earliest encounter in an earlier frame. Estimate paired prevalence discrepancy within that sample. Transport of sensitivity and specificity to the corrected all-admission population lacks support.
+
+The rater and analysis stages produced the accepted extension at [commit `63e3682`](https://github.com/reblocke/Hypercap-CC-NLP/commit/63e36825307b15abedf72af3e0fb280ca01d9c62) with results label `2026-12-11`. The private acceptance receipt `ticket03-20261211-63e3682` records the input and manuscript hashes, claim reconciliation, reviewed aggregate manifest and portable checksums. The manuscript is awaiting author review.
+
 ## 2026-12-08 — Scientific corrections after refactor parity
 
 The approved corrections retain the admission cohort, primary gas rule and classifier decision rules. ICU pH comes from verified typed items. Exact full-stay threshold flags replace first-value approximations. Descriptive IMV includes verified untimed evidence while temporal order requires a reliable observation time. The active ICD-9 dictionary explicitly identifies continuous invasive ventilation for 96.70–72. The ICD-10 ventilation-duration titles do not specify airway route. They and airway-placement-only codes remain billing comparators. The independent adjudicated benchmark uses private admission keys and count-based class F1. Historical numeric claims remain bound to the August producer.

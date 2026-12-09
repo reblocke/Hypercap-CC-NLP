@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
+
+from dotenv import dotenv_values
 
 
 def _bootstrap_src_path() -> None:
@@ -36,6 +39,10 @@ from hypercap_cc_nlp.workflow_contracts import cohort_qa_dir  # noqa: E402
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check-destinations", action="store_true",
+        help="Check write isolation and date freshness, then exit before creating audit outputs.",
+    )
     parser.add_argument(
         "--baseline",
         default="latest",
@@ -66,13 +73,77 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def audit_results_directory(work_dir: Path) -> Path:
+    """Resolve the same write root, date and dated directory the notebooks use."""
+    snapshot_value = os.getenv("ACCEPTED_SNAPSHOT_ROOT")
+    if not snapshot_value or not Path(snapshot_value).expanduser().is_dir():
+        raise ValueError("Set ACCEPTED_SNAPSHOT_ROOT to the preserved snapshot directory.")
+    snapshot = Path(snapshot_value).expanduser().resolve()
+    if work_dir.is_relative_to(snapshot) or snapshot.is_relative_to(work_dir):
+        raise ValueError("WORK_DIR and ACCEPTED_SNAPSHOT_ROOT must be separate physical trees.")
+
+    # load_dotenv() in the notebooks gives the process environment precedence.
+    configured_root = os.environ.get("WORK_DIR", dotenv_values(work_dir / ".env").get("WORK_DIR"))
+    if configured_root is not None and Path(configured_root).expanduser().resolve() != work_dir:
+        raise ValueError("WORK_DIR must resolve to the audit checkout. Check the environment and .env.")
+
+    label = os.environ.get("RESULTS_DATE", date.today().isoformat())
+    try:
+        parsed = date.fromisoformat(label)
+    except ValueError:
+        raise ValueError("RESULTS_DATE must be a calendar date in YYYY-MM-DD format.") from None
+    if label != parsed.isoformat() or label == "2026-08-25":
+        raise ValueError("RESULTS_DATE must be a fresh YYYY-MM-DD date other than the historical baseline.")
+    destination = work_dir / "Results" / label
+    actual = Path(os.environ.get("RESULTS_DIR", str(destination))).expanduser().resolve()
+    if actual != destination:
+        raise ValueError(f"RESULTS_DIR must resolve to the checkout's Results/{label}.")
+    if destination.exists() or destination.is_symlink():
+        raise ValueError(f"Results/{label} already exists. Choose an unused RESULTS_DATE.")
+
+    prior_runs = work_dir / "MIMIC tabular data" / "prior runs"
+    for stage in ("cohort", "classifier", "analysis"):
+        receipt = prior_runs / f"{label} {stage}_run_manifest.json"
+        if receipt.exists() or receipt.is_symlink():
+            raise ValueError(f"Producer receipt {receipt.name} already exists. Choose an unused RESULTS_DATE.")
+
+    # Fixed-name handoffs and QA files are written independently of RESULTS_DATE.
+    # Directory links, individual linked files, and shared hard links defeat isolation.
+    for name in ("MIMIC tabular data", "artifacts/qa", "debug", "Annotation/Full Annotations/Agreement Metrics"):
+        directory = work_dir / name
+        if directory.resolve() != directory:
+            raise ValueError(f"Linked audit output directory: {name}")
+        for path in directory.rglob("*"):
+            if path.is_symlink() or (path.is_file() and path.stat().st_nlink > 1):
+                raise ValueError(f"Linked audit output: {path.relative_to(work_dir)}")
+    return destination
+
+
 def main() -> int:
     args = _parse_args()
     work_dir = Path.cwd().resolve()
     run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    if run_id in {".", ".."} or Path(run_id).name != run_id:
+        raise SystemExit("--run-id must be a single directory name.")
+    try:
+        destination = audit_results_directory(work_dir)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    if args.check_destinations:
+        return 0
+
     audit_dir = work_dir / "debug" / "pipeline_audit" / run_id
+    if audit_dir.exists():
+        raise SystemExit(f"Audit run ID already exists: {run_id}")
+    # Reserve the checked date before starting any stage, including concurrent retries.
+    destination.mkdir(parents=True, exist_ok=False)
+    os.environ.update(
+        WORK_DIR=str(work_dir),
+        RESULTS_DATE=destination.name,
+        RESULTS_DIR=str(destination.relative_to(work_dir)),
+    )
     logs_dir = audit_dir / "logs"
-    audit_dir.mkdir(parents=True, exist_ok=True)
+    audit_dir.mkdir(parents=True, exist_ok=False)
 
     pre_run_qa_summary: dict | None = None
     qa_path = cohort_qa_dir(work_dir) / "qa_summary.json"
@@ -90,8 +161,12 @@ def main() -> int:
         args.baseline,
         pre_run_qa_summary=pre_run_qa_summary,
     )
-    stage_commands = resolve_stage_commands(args.pipeline_mode)
-    consistency_command = "make quarto-pipeline"
+    # Explicit assignments take precedence over command-line overrides in inherited MAKEFLAGS.
+    destinations = ' WORK_DIR="$WORK_DIR" RESULTS_DATE="$RESULTS_DATE" RESULTS_DIR="$RESULTS_DIR"'
+    stage_commands = tuple(
+        (name, command + destinations) for name, command in resolve_stage_commands(args.pipeline_mode)
+    )
+    consistency_command = "make quarto-pipeline" + destinations
     pipeline_run = run_pipeline_with_logs(
         work_dir,
         logs_dir,

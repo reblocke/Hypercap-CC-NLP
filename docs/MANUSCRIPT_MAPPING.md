@@ -12,6 +12,7 @@ The most recent [working manuscript](../working-drafts/README.md) is dated Septe
 | Figure 4 | Grouped RFV prevalence by qualifying-gas pH | `Figure 4.pdf`, `Figure 4.xlsx`, including its denominator and pH source audits |
 | Table 1 | Baseline characteristics, descriptive ventilation and other hospital outcomes | `Table 1.xlsx`; the working draft combines smaller race categories in its display |
 | Table 2 | Canonical RFV prevalence using all five label slots, with each admission counted once per category | `Table 2.xlsx`; `Prevalence_Uncertainty.xlsx` preserves the underlying estimates and bootstrap summaries |
+| Table 3 | Combined presentation timing and documented IMV sensitivity in five populations | `Table 3.xlsx` and `Table 3.pdf` |
 
 ## Supplement and sensitivity results
 
@@ -27,8 +28,10 @@ The most recent [working manuscript](../working-drafts/README.md) is dated Septe
 | First eligible admission per patient | `First_Admission_Sensitivity.xlsx` |
 | Gas source, unknown-source gas, administrative-only exclusions, and stricter PCO2 thresholds | `Sensitivity_Analysis_Suite.xlsx`; the bundle includes both exact full-stay threshold sheets. The historical run did not produce an ICD-era sensitivity |
 | Supplementary Appendix 1, classifier methods, taxonomy and direct adjudicated benchmark | The classifier and rater stages produce `NLP_Classifier_Supplement_Tables.xlsx` and `Rater_Benchmark_Supplement_Tables.xlsx`. The analysis stage selects sheets for `Appendix_1_Classifier.xlsx` and `Appendix_1_Validation.xlsx`. The full upstream workbooks remain private. |
+| Presentation and timing extension | `Presentation_Timing_Supplement.xlsx` supplies full RFV distributions, clinical composition, direct contrasts and ambiguity-window results. |
+| Paired prevalence discrepancy | The `prevalence_discrepancy` sheet in the validation appendix compares the adjudicated and scored visits. |
 
-Figure S10 is required by the workflow. The September draft uses the IMV comparison in the abstract and has supplement captions through S9. During manuscript revision, add the S10 callout and caption and specify the comparator in the abstract. The reported range there covers the other two determinate strata. Figure S10 reports indeterminate timing separately. Its cohort provenance is the aggregate `artifacts/qa/cohort/imv_qualifying_gas_timing_audit.csv`.
+The September source draft has captions through S9. The submission candidate calls out Figure S10, identifies each comparator and shows indeterminate timing separately. Its cohort provenance is the aggregate `artifacts/qa/cohort/imv_qualifying_gas_timing_audit.csv`.
 
 ## Scientific corrections
 

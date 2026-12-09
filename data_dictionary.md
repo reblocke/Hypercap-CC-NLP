@@ -119,6 +119,10 @@ Ticket-defined aggregate outputs are:
 None may contain `subject_id`, `hadm_id`, `ed_stay_id`, raw chief-complaint
 text, or other row-level MIMIC data.
 
+## Post-preprint aggregate quantities
+
+Table 3 uses admissions as the prevalence denominator and reports unique patients and percent retained from the named reference. The early/no-prior row is the exact intersection. The clinical reason measure includes all codable nonadministrative categories. The accompanying workbook distinguishes administrative-only, uncodable/empty, respiratory and mixed presentations. Signed percentage-point contrasts and their patient-cluster intervals appear alongside the compared group sizes. Timestamp robustness counts use the actual documented event times. The validation appendix defines prevalence discrepancy as 100 times false positives minus false negatives, divided by all adjudicated visits.
+
 ## Fields Requiring Review
 
 Rows marked `needs_review` in the CSV are inferred from code and manuscript

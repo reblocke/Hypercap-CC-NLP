@@ -88,3 +88,38 @@ def test_classifier_load_is_immutable_local_and_untrusted():
     assert "048ad4491de0fb4e2695bfe4705da67caf4804b8" in source
     assert "local_files_only=True" in source and "trust_remote_code=False" in source
     assert '"spacy_model_version"' in source and '"model_files_sha256"' in source
+
+
+def test_runbook_provisions_and_verifies_the_offline_classifier(tmp_path, monkeypatch):
+    import json
+    import huggingface_hub
+
+    setup = (ROOT / "README.md").read_text().split("### Restricted Rendering Prerequisites", 1)[1].split("\n### ", 1)[0]
+    blocks = re.findall(r"uv run python - <<'PY'\n(.*?)\nPY\n", setup, re.S)
+    example = next((block for block in blocks if "snapshot_download" in block), None)
+    assert example, "Restricted setup needs an executable pinned snapshot provisioning example."
+    classifier = (ROOT / "Hypercap CC NLP Classifier.qmd").read_text()
+    model = re.search(r'model_name: str = "([^"]+)"', classifier)[1]
+    revision = re.search(r'model_revision: str = "([^"]+)"', classifier)[1]
+    (tmp_path / "specs").mkdir()
+    snapshot = tmp_path / "hub" / revision
+    manifest = Path("specs/classifier_snapshot_sha256.json")
+    expected = {}
+    for name in json.loads((ROOT / manifest).read_text()):
+        component = snapshot / name
+        component.parent.mkdir(parents=True, exist_ok=True)
+        component.write_bytes(name.encode())
+        expected[name] = hashlib.sha256(component.read_bytes()).hexdigest()
+    (tmp_path / manifest).write_text(json.dumps(expected))
+
+    def provision(repo_id, *, revision, allow_patterns):
+        assert repo_id == model and revision == snapshot.name
+        assert set(allow_patterns) == set(expected)
+        return str(snapshot)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", provision)
+    exec(compile(example, "README.md", "exec"), {})
+    (snapshot / "tokenizer.json").write_bytes(b"corrupt")
+    with pytest.raises((ValueError, SystemExit), match="tokenizer.json"):
+        exec(compile(example, "README.md", "exec"), {})

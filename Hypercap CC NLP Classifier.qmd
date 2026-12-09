@@ -4704,6 +4704,7 @@ stage_manifest["outputs"] = {
     "hypercap_flags_audit_path": _manifest_relpath(hypercap_flags_audit_path),
     "classifier_contract_report_path": _manifest_relpath(contract_report_path),
     "nlp_classifier_supplement_tables_path": _manifest_relpath(classifier_supplement_tables_path),
+    "nlp_classifier_supplement_tables_sha256": _sha256(classifier_supplement_tables_path),
 }
 stage_manifest["annotation_benchmark"] = annotation_benchmark_status
 stage_manifest = sanitize_manifest_payload(stage_manifest, work_dir=WORK_DIR)

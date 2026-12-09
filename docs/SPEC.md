@@ -31,7 +31,7 @@ Stage ownership is fixed to those notebooks. `make quarto-reyan-figures` remains
 | `Hypercap CC NLP Analysis.qmd` | `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx` unless overridden by `ANALYSIS_INPUT_FILENAME`, plus its matching required private `MIMICIV IMV source provenance.json`, cohort QA, and the classifier and rater methods workbooks for Appendix 1 | Figures, tables, PDFs, submission bundle, and analysis exports under `Results/YYYY-MM-DD/`; QA checks under `artifacts/qa/analysis/` |
 | `Chart Review Sample Calc.qmd` | Local R package environment plus notebook inputs | `Results/YYYY-MM-DD/Chart Review Sample Calc.html` and `Results/YYYY-MM-DD/Chart Review Sample Calc_files/` |
 
-Pipeline order is `cohort -> classifier -> rater -> analysis`. The analysis stage's statistical estimates come from the canonical NLP workbook. The committed `analysis_manifest.yml` freezes definition-only manuscript rules including the admission-level unit of analysis, RFV taxonomy, gas thresholds, timing windows, pH/HCO3 bands, and sensitivity definitions. The clean submission bundle copies selected publication-facing assets into `Results/YYYY-MM-DD/submission_assets/` and writes `submission_assets_manifest.csv`. Complete submission packaging requires both upstream methods workbooks. An analysis-only replay uses verified copies under the selected results date.
+Pipeline order is `cohort -> classifier -> rater -> analysis`. The analysis stage's statistical estimates come from the canonical NLP workbook. The committed `analysis_manifest.yml` freezes definition-only manuscript rules including the admission-level unit of analysis, RFV taxonomy, gas thresholds, timing windows, pH/HCO3 bands, and sensitivity definitions. The clean submission bundle copies selected publication-facing assets into `Results/YYYY-MM-DD/submission_assets/` and writes `submission_assets_manifest.csv`. Complete submission packaging requires both upstream methods workbooks. An analysis-only replay uses verified copies under the selected results date. A missing source or failed aggregate validation stops publication and preserves any previously valid bundle.
 
 Manual annotation workbook curation remains private and independent. The public `Annotation/` directory contains only classifier resource CSVs and the example resource manifest.
 
@@ -41,7 +41,7 @@ Generated outputs are local/private by default:
 
 - stage PDFs: `Results/YYYY-MM-DD/MIMICIV_hypercap_EXT_cohort.pdf`, `Hypercap CC NLP Classifier.pdf`, `Rater Agreement Analysis.pdf`, and `Hypercap CC NLP Analysis.pdf`
 - chart-review render: `Results/YYYY-MM-DD/Chart Review Sample Calc.html` plus its HTML bundle
-- manuscript assets: `Figure 1.pdf`, `Figure 2-4.pdf/.xlsx`, `Table 1-2.xlsx`, supplement figures `Figure S1-S10.pdf/.png`, and selected `Figure S*.xlsx` workbooks as produced by the analysis notebook
+- manuscript assets: `Figure 1.pdf`, `Figure 2-4.pdf/.xlsx`, `Table 1-3.xlsx`, supplement figures `Figure S1-S10.pdf/.png`, and selected `Figure S*.xlsx` workbooks as produced by the analysis notebook
 - submission bundle: `Results/YYYY-MM-DD/submission_assets/`
 - run-level output manifest and reviewer README: `Results/YYYY-MM-DD/submission_manifest.xlsx`, `submission_manifest.csv`, and `OUTPUTS_README.md`
 - aggregate analysis workbooks for first admissions, early qualifying gas, gas source, administrative-only exclusion, exact full-stay stricter PCO2 thresholds, observed IMV timing, and separate pH/bicarbonate source availability; see the [manuscript mapping](MANUSCRIPT_MAPPING.md)
@@ -52,7 +52,7 @@ Generated outputs are local/private by default:
 - private handoff workbooks: `MIMIC tabular data/MIMICIV all with CC.xlsx` and `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx`
 - required private IMV source-evidence sidecar: `MIMIC tabular data/MIMICIV IMV source provenance.json` and a dated copy under `prior runs/`; never a submission asset
 - optional private direct annotation benchmark outputs: `MIMIC tabular data/annotation_benchmark_with_NLP.xlsx`, `annotation_visit_candidate_scores.csv`, and `annotation_segment_candidate_scores.csv`
-- the full rater methods workbook is private. The submission appendix selects aggregate benchmark sheets. Visit-level examples, including redacted disagreement rows, stay outside the bundle.
+- the full rater methods workbook is private. The submission appendix selects aggregate sheets using the chosen `benchmark_source` in the workbook’s `matched_denominators` sheet. The direct benchmark includes paired prevalence discrepancy. The cohort-overlap benchmark reports aggregate agreement and denominators, including when selected by `auto`. The builder validates the exact case-sensitive column set for each published sheet before replacing the bundle. The rater records `cohort_overlap_status` in the denominators, headline metrics, notes and direct discrepancy. A completed comparison reports its measured count, including zero. A skipped optional comparison reports `not_run` and leaves its count blank. Visit-level examples, including redacted disagreement rows, stay outside the bundle.
 
 Submission-facing aggregate outputs must not include `subject_id`, `hadm_id`, `ed_stay_id`, raw chief complaint text, or other row-level MIMIC data. Private row-level audit files, when generated for local review, are allowed only under ignored output locations and must not be included in `submission_assets/`.
 
@@ -93,6 +93,9 @@ These environment variables change the contract-relevant execution surface:
 | `CLASSIFIER_ANNOTATION_CC_COLUMN` | Overrides chief-complaint column detection for direct annotation scoring |
 | `RATER_NLP_INPUT_FILENAME` | Overrides the rater stage NLP-workbook handoff input |
 | `RATER_ANNOTATION_PATH` | Overrides the annotation workbook used by the rater stage |
+| `RATER_CLASSIFIER_RESULTS_DATE` | Classifier evidence date for an authorized downstream replay. Defaults to the rater output date. Record the original receipt and its SHA-256 in the rater manifest. |
+| `ANALYSIS_RATER_RESULTS_DATE` | Producer date of a staged rater workbook in an analysis-only replay. Defaults to the analysis output date. |
+| `ANALYSIS_CLASSIFIER_ACCEPTANCE_ROOT`, `ANALYSIS_RATER_ACCEPTANCE_ROOT` | For a producer receipt that predates methods-workbook hashes, the private packet directory whose portable `SHA256SUMS.txt` authenticates both the original receipt and the dated workbook. |
 | `RATER_BENCHMARK_SOURCE` | Selects NLP validation denominator: `auto`, `annotation_direct`, or `cohort_overlap` |
 | `RATER_ANNOTATION_BENCHMARK_NLP_FILENAME` | Overrides the direct annotation NLP workbook consumed by the rater stage |
 | `RATER_ANNOTATION_VISIT_CANDIDATE_SCORES_FILENAME` | Overrides the direct annotation visit-candidate sidecar consumed by the rater stage |
@@ -338,6 +341,14 @@ The receiving machine can run downstream stages from these inputs, but the run
 is not an end-to-end render on one machine and must retain both input checksums
 and their producing-stage provenance.
 
+### Post-preprint submission analysis
+
+For a downstream replay, verify the sealed cohort, classified handoff, IMV sidecar, adjudicated source, direct scored workbook, classifier candidate-score files and classifier methods workbook. Preserve the original classifier receipt under its producer date. Place the verified classifier methods workbook in the new results directory and run `quarto-rater` with `RATER_BENCHMARK_SOURCE=annotation_direct`, then `quarto-analysis`. The analysis verifies both methods workbook hashes before reading the sheets, checks the selected benchmark against its rater receipt and matches the rater’s classifier identity and classified handoff hash to the analysis input. Both producer identities and the verified hashes are recorded in the analysis manifest. For an analysis-only replay, stage the original rater receipt in its fixed QA location and set `ANALYSIS_RATER_RESULTS_DATE` to its producer date. A pre-status rater workbook can be published when its sealed receipt documents a completed overlap comparison. Rerun the rater for an older unmeasured diagnostic.
+
+Table 3 reports broad, gas-positive, early gas, no prior observed IMV, and their early/no-prior intersection. Early means an elapsed interval from zero to strictly less than six hours. Indeterminate IMV order is eligible when only early gas is required. Record admissions, patients, retention, RFV prevalence and signed percentage-point differences. Use patient-cluster draws shared across the compared groups. The first comparison uses the broad parent and the gas restrictions use the gas-positive parent. Include valid draw counts. The private run's aggregate supplement covers the canonical and grouped RFVs, clinical composition, direct timing contrasts, signed near-ties, source discordance and the inclusive 30- and 60-minute ambiguity windows. Source disagreement is assessed across available documented source times.
+
+The validation appendix reports paired NLP minus human prevalence for the five leading categories and the distinct manuscript grouping. Collapse multiple labels within each patient-admission before counting the composite. Sampled patients have equal weights. The rater stage computes the discrepancy, its paired patient interval, sensitivity and specificity. The target of this estimate is the validation sampling frame.
+
 ## Stage-Owned Invariants
 
 The cohort-stage blood-gas item selection is versioned in `specs/blood_gas_itemids.json`.
@@ -398,7 +409,7 @@ the ledger. For an external preserved snapshot, set `RESULTS_DIR` to its
 `Results/2026-08-25` directory and `NUMERIC_QA_DIR` to its `artifacts/qa`.
 The combined `quarto-pipeline-audit` requires `ACCEPTED_SNAPSHOT_ROOT` and
 checks this historical evidence before rendering into a separate working
-checkout with an unused `RESULTS_DATE`.
+checkout with an unused `RESULTS_DATE`. Both the Make target and the standalone audit runner require physically separate checkout and snapshot trees. The effective `WORK_DIR` must match the checkout, and every stage uses that checkout’s `Results/<date>`. A date is already in use if the results directory or a dated cohort, classifier or analysis receipt exists in the checkout.
 
 Manuscript/preprint files, dated decision history, prior Results directories,
 prior-run manifests, and sealed acceptance evidence are excluded from replacement.
