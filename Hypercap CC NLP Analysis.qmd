@@ -8907,11 +8907,11 @@ def make_presentation_table(estimates):
             "Admissions\n(patients)": f"{resp.admissions:,}\n({resp.patients:,})",
             "Reference\n(% retained)": f"{reference}\n({resp.retained_percent:.1f}%)",
             "Respiratory %\n(95% CI)": interval(resp, "prevalence_percent", "prevalence_ci_lower", "prevalence_ci_upper"),
-            "Respiratory Δ, pp\n(95% CI)": interval(resp, "difference_pp", "difference_ci_lower", "difference_ci_upper"),
+            "Respiratory diff., pp\n(95% CI)": interval(resp, "difference_pp", "difference_ci_lower", "difference_ci_upper"),
             "Injuries/adverse %\n(95% CI)": interval(injury, "prevalence_percent", "prevalence_ci_lower", "prevalence_ci_upper"),
-            "Injuries Δ, pp\n(95% CI)": interval(injury, "difference_pp", "difference_ci_lower", "difference_ci_upper"),
+            "Injuries diff., pp\n(95% CI)": interval(injury, "difference_pp", "difference_ci_lower", "difference_ci_upper"),
             "No respiratory %\n(95% CI)": interval(no_resp, "prevalence_percent", "prevalence_ci_lower", "prevalence_ci_upper"),
-            "Clinical nonresp. only %\n(95% CI)": interval(clinical, "prevalence_percent", "prevalence_ci_lower", "prevalence_ci_upper"),
+            "Nonresp. clinical RFV\nwithout respiratory, % (95% CI)": interval(clinical, "prevalence_percent", "prevalence_ci_lower", "prevalence_ci_upper"),
         })
     return pd.DataFrame(rows)
 ```
