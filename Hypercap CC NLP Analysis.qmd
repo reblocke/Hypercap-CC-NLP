@@ -18,7 +18,7 @@ execute:
 
 # Workbook for MIMIC Hypercapnia Presenting Chief Concern Analysis
 
-This notebook is the single deterministic workflow for the merged analysis plus manuscript-facing figures/tables stage for the NLP-augmented hypercapnia cohort workbook, including the former Reyan manuscript-facing figures/tables stage.
+This stage generates the manuscript exhibits and their source workbooks from the classified admission cohort.
 
 ## Stage contract (pipeline-facing)
 
@@ -29,23 +29,9 @@ This notebook is the single deterministic workflow for the merged analysis plus 
 - **Key env vars:** `WORK_DIR`, `ANALYSIS_INPUT_FILENAME`, `RESULTS_DATE`.
 - **QA artifacts consumed:** `artifacts/qa/cohort/qa_summary.json` and contract-synced QA payload fields.
 
-## Summary of functionality
+## Outputs and checks
 
-This stage turns the final NLP workbook into summary tables/figures for interpretation and manuscript assembly.
-
-Use this reading order:
-
-1. **Environment gate**: checks required packages before analysis starts.
-2. **Load data + helper functions**: standardizes key binary flags and category logic.
-3. **Primary overlap analyses**: compares ICD-based and gas-based ascertainment groups.
-4. **Symptom composition analyses**: shows which complaint categories are common in each overlap stratum.
-5. **Manuscript output section**: writes main-manuscript `Figure 1`-`Figure 4`, `Table 1`-`Table 2`, and manuscript supplement aliases (`Figure S1`-`Figure S10`) into `Results/YYYY-MM-DD/`.
-6. **Retained secondary-output section**: keeps the non-manuscript figures/tables on descriptive filenames in the same flat `Results/YYYY-MM-DD/` directory.
-7. **QC transparency + export section**: surfaces data-quality metrics from `artifacts/qa/cohort/qa_summary.json` and writes reproducible manifests/verification outputs, with QA-only sidecars under `artifacts/qa/analysis/`.
-
-Documentation pattern:
-- Helper functions are short and single-purpose.
-- Each major block states what question it answers before calculating outputs.
+The analysis produces Tables 1–2, Figures 1–4 and S1–S10, the timing and other sensitivity workbooks, and the aggregate submission bundle. Private RFV diagnostics and the cohort source-provenance checks remain available for verification. The early qualifying-gas windows are <6 hours and ≤24 hours. The historical stricter PCO2 estimates remain pending correction in Ticket 02.
 
 ## Environment Gate
 
@@ -61,7 +47,6 @@ required_packages = [
     "matplotlib",
     "seaborn",
     "statsmodels",
-    "upsetplot",
     "openpyxl",
 ]
 missing = [pkg for pkg in required_packages if importlib.util.find_spec(pkg) is None]
@@ -76,7 +61,7 @@ print("Environment check passed.")
 
 ## Load Data
 
-Use a single canonical workbook path under `MIMIC tabular data`.
+Load the classified admission workbook under `MIMIC tabular data`.
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-002
@@ -99,15 +84,13 @@ from typing import Any, Iterable
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.patches import FancyBboxPatch
+from IPython.display import display
 import numpy as np
 from openpyxl import load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 import pandas as pd
 import seaborn as sns
-import statsmodels.api as sm
-import statsmodels.formula.api as smf
 from statsmodels.stats.proportion import proportion_confint
-from upsetplot import UpSet, from_indicators
 
 WORK_DIR = Path(os.getenv("WORK_DIR", Path.cwd())).expanduser().resolve()
 CANONICAL_NLP_FILENAME = "MIMICIV all with CC_with_NLP.xlsx"
@@ -118,7 +101,6 @@ OUTPUT_DIR = RESULTS_DIR
 SECONDARY_OUTPUT_DIR = RESULTS_DIR
 MANUSCRIPT_RESULTS_DIR = RESULTS_DIR
 ANALYSIS_QA_DIR = WORK_DIR / "artifacts" / "qa" / "analysis"
-CONSORT_ARTIFACT_DIR = ANALYSIS_QA_DIR / "consort"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 ANALYSIS_QA_DIR.mkdir(parents=True, exist_ok=True)
 ```
@@ -304,53 +286,6 @@ def classify_gas_source_overlap(
 # Helper group: compact reusable utilities for tabulation and report rendering.
 
 
-def binary_crosstab_yes_no(df: pd.DataFrame, row_col: str, flag_col: str) -> pd.DataFrame:
-    """Build a No/Yes crosstab with percent-yes by row group.
-
-    Use this for quick binary prevalence summaries (e.g., by inclusion route).
-    """
-    ensure_required_columns(df, [row_col, flag_col])
-    tab = pd.crosstab(df[row_col], to_binary_flag(df[flag_col]), margins=False, dropna=False)
-    tab = tab.reindex(columns=[0, 1], fill_value=0)
-    tab.columns = ["No", "Yes"]
-    row_totals = tab.sum(axis=1).replace(0, np.nan)
-    tab["Percent_yes"] = (tab["Yes"] / row_totals * 100).round(1).fillna(0)
-    return tab
-
-
-def symptom_distribution_by_overlap(
-    df: pd.DataFrame,
-    group_col: str,
-    symptom_col: str,
-    top_k: int = 10,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Summarize symptom composition by overlap group (top-k + `Other` collapse).
-
-    Use this for workbook-ready symptom composition tables by any grouping column.
-    """
-    ensure_required_columns(df, [group_col, symptom_col])
-    tmp = df.dropna(subset=[group_col, symptom_col]).copy()
-    if tmp.empty:
-        return pd.DataFrame(columns=[group_col, "symptom_group", "N", "Percent"]), pd.DataFrame()
-    top_symptoms = tmp[symptom_col].value_counts(dropna=False).head(top_k).index
-    tmp["symptom_group"] = tmp[symptom_col].where(tmp[symptom_col].isin(top_symptoms), "Other")
-    counts = (
-        tmp.groupby([group_col, "symptom_group"], dropna=False)
-        .size()
-        .reset_index(name="N")
-    )
-    counts["Percent"] = (
-        counts.groupby(group_col)["N"].transform(lambda x: x / x.sum() * 100).round(1)
-    )
-    pivot = counts.pivot_table(
-        index="symptom_group",
-        columns=group_col,
-        values="Percent",
-        fill_value=0,
-    ).round(1)
-    return counts, pivot
-
-
 def select_preferred_vital_column(
     df: pd.DataFrame,
     *,
@@ -369,48 +304,6 @@ def select_preferred_vital_column(
     return None
 
 
-def render_latex_longtable(
-    table_df: pd.DataFrame,
-    *,
-    caption: str,
-    label: str,
-    landscape: bool = False,
-    index: bool = True,
-) -> str:
-    """Render DataFrame to LaTeX longtable text for appendix/report embedding.
-
-    Use this for deterministic longtable output in Quarto/PDF appendix sections.
-    """
-    safe_caption = caption.replace("%", r"\%")
-    safe_label = label.replace("_", "-")
-    latex_text = table_df.to_latex(
-        index=index,
-        escape=True,
-        longtable=True,
-        caption=safe_caption,
-        label=safe_label,
-    )
-    if landscape:
-        latex_text = "\\begin{landscape}\n" + latex_text + "\n\\end{landscape}\n"
-    return latex_text
-
-
-def add_wilson_ci(
-    summary_df: pd.DataFrame,
-    *,
-    count_col: str = "n_with_category",
-    denom_col: str = "N_group",
-) -> pd.DataFrame:
-    """Attach Wilson 95% confidence intervals to a prevalence summary."""
-    out = summary_df.copy()
-    ci_low, ci_high = proportion_confint(
-        out[count_col],
-        out[denom_col],
-        method="wilson",
-    )
-    out["CI_lower"] = ci_low * 100
-    out["CI_upper"] = ci_high * 100
-    return out
 ```
 
 ### 2.4 Export-registry helpers and workbook load
@@ -418,7 +311,6 @@ def add_wilson_ci(
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-002d
 # Helper group: deterministic export writing + run-level input initialization.
-
 
 
 # Helper group: local RFV multi-label helpers.
@@ -2680,128 +2572,6 @@ def summarize_labels_per_encounter(
     return summary
 
 
-COMORBIDITY_FLAGS: tuple[tuple[str, str], ...] = (
-    ("flag_copd", "COPD"),
-    ("flag_osa_ohs", "OSA/OHS"),
-    ("flag_chf", "CHF"),
-    ("flag_neuromuscular", "Neuromuscular disease"),
-    ("flag_opioid_substance", "Opioid/substance"),
-    ("flag_pneumonia", "Pneumonia"),
-)
-
-
-def _ordered_categories_for_comorbidity_summary(*, grouped: bool) -> list[str]:
-    if grouped:
-        return list(RFV_GROUP_ORDER)
-    return list(RFV_CANONICAL_LABELS)
-
-
-def summarize_rfv_prevalence_by_comorbidity(
-    df: pd.DataFrame,
-    *,
-    grouped: bool,
-    max_rfv: int = 5,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Summarize multi-label RFV prevalence by each comorbidity flag."""
-    flag_columns = [flag for flag, _ in COMORBIDITY_FLAGS]
-    ensure_required_columns(df, flag_columns)
-
-    artifacts = build_rfv_label_artifacts(df, max_rfv=max_rfv)
-    membership_long = artifacts["grouped_membership_long" if grouped else "analytical_membership_long"].copy()
-    category_order = _ordered_categories_for_comorbidity_summary(grouped=grouped)
-    encounter_id = resolve_encounter_id(df)
-    flag_frame = pd.DataFrame({"encounter_id": encounter_id}, index=df.index)
-    for flag_col, _flag_label in COMORBIDITY_FLAGS:
-        flag_frame[flag_col] = to_binary_flag(df[flag_col]).astype("int64")
-    if membership_long.empty:
-        membership_long = pd.DataFrame(columns=["encounter_id", "category"])
-
-    rows: list[dict[str, object]] = []
-    denominator_rows: list[dict[str, object]] = []
-    representation = "grouped_multilabel" if grouped else "full_multilabel"
-    for flag_col, flag_label in COMORBIDITY_FLAGS:
-        n_with_flag = int(flag_frame[flag_col].sum())
-        n_without_flag = int(len(flag_frame) - n_with_flag)
-        denominator_rows.append(
-            {
-                "flag_column": flag_col,
-                "flag_label": flag_label,
-                "n_with_flag": n_with_flag,
-                "n_without_flag": n_without_flag,
-                "N_base_cohort": int(len(flag_frame)),
-            }
-        )
-        if n_with_flag == 0 or n_without_flag == 0:
-            raise ValueError(f"Comorbidity flag {flag_col} has a zero denominator.")
-
-        membership_with_flag = membership_long.merge(
-            flag_frame[["encounter_id", flag_col]],
-            on="encounter_id",
-            how="left",
-            validate="many_to_one",
-        )
-        for category in category_order:
-            category_membership = membership_with_flag.loc[membership_with_flag["category"].eq(category)]
-            n_flag_and_category = int(category_membership[flag_col].fillna(0).astype(int).sum())
-            n_no_flag_and_category = int(len(category_membership) - n_flag_and_category)
-            pct_flag = n_flag_and_category / n_with_flag * 100
-            pct_no_flag = n_no_flag_and_category / n_without_flag * 100
-            rows.append(
-                {
-                    "representation": representation,
-                    "flag_column": flag_col,
-                    "flag_label": flag_label,
-                    "category": category,
-                    "n_with_flag": n_with_flag,
-                    "n_without_flag": n_without_flag,
-                    "n_flag_and_category": n_flag_and_category,
-                    "pct_flag_encounters_with_category": pct_flag,
-                    "n_no_flag_and_category": n_no_flag_and_category,
-                    "pct_no_flag_encounters_with_category": pct_no_flag,
-                    "absolute_difference_pp": pct_flag - pct_no_flag,
-                    "non_mutually_exclusive": True,
-                }
-            )
-
-    summary = pd.DataFrame(rows)
-    prevalence_columns = [
-        "pct_flag_encounters_with_category",
-        "pct_no_flag_encounters_with_category",
-    ]
-    if not summary[prevalence_columns].apply(lambda series: series.between(0, 100).all()).all():
-        raise ValueError("Comorbidity-stratified RFV prevalence values must be in [0, 100].")
-    return summary, pd.DataFrame(denominator_rows)
-
-
-def plot_comorbidity_rfv_heatmap(grouped_summary: pd.DataFrame) -> plt.Figure:
-    """Plot absolute percentage-point RFV differences by comorbidity flag."""
-    heatmap_data = grouped_summary.pivot_table(
-        index="flag_label",
-        columns="category",
-        values="absolute_difference_pp",
-        aggfunc="first",
-    ).reindex(
-        index=[label for _flag, label in COMORBIDITY_FLAGS],
-        columns=list(RFV_GROUP_ORDER),
-    )
-    fig, ax = plt.subplots(figsize=(10.2, 4.8))
-    vmax = max(float(np.nanmax(np.abs(heatmap_data.to_numpy()))), 1.0)
-    image = ax.imshow(heatmap_data.to_numpy(), cmap="Greys", aspect="auto", vmin=-vmax, vmax=vmax)
-    ax.set_xticks(range(len(heatmap_data.columns)))
-    ax.set_xticklabels(heatmap_data.columns, rotation=35, ha="right")
-    ax.set_yticks(range(len(heatmap_data.index)))
-    ax.set_yticklabels(heatmap_data.index)
-    ax.set_xlabel("Grouped RFV category")
-    ax.set_ylabel("Comorbidity flag")
-    for row_idx in range(heatmap_data.shape[0]):
-        for col_idx in range(heatmap_data.shape[1]):
-            value = heatmap_data.iloc[row_idx, col_idx]
-            if pd.notna(value):
-                ax.text(col_idx, row_idx, f"{value:+.1f}", ha="center", va="center", fontsize=8)
-    fig.colorbar(image, ax=ax, label="Absolute difference (percentage points)")
-    fig.tight_layout()
-    return fig
-
 # Helper group: local run-manifest helpers.
 # These remain notebook-native so the rendered stage does not depend on src/.
 
@@ -3029,7 +2799,6 @@ def write_excel_export(
     sheets: list[dict[str, object]] | dict[str, tuple[pd.DataFrame, bool] | pd.DataFrame],
     *,
     filename: str | None = None,
-    alias_keys: list[str] | None = None,
     builder: str | None = None,
     output_dir: Path | None = None,
     scope: str | None = None,
@@ -3059,20 +2828,13 @@ def write_excel_export(
     else:
         sheet_specs = sheets
 
-    def _write_workbook(destination: Path) -> None:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with pd.ExcelWriter(destination, engine="openpyxl") as writer:
-            for spec in sheet_specs:
-                frame = spec["df"]
-                if not isinstance(frame, pd.DataFrame):
-                    raise TypeError(f"Export sheet '{spec['sheet_name']}' is not a DataFrame.")
-                frame.to_excel(
-                    writer,
-                    sheet_name=str(spec["sheet_name"]),
-                    index=bool(spec.get("index", False)),
-                )
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        for spec in sheet_specs:
+            frame = spec["df"]
+            if not isinstance(frame, pd.DataFrame):
+                raise TypeError(f"Export sheet '{spec['sheet_name']}' is not a DataFrame.")
+            frame.to_excel(writer, sheet_name=str(spec["sheet_name"]), index=bool(spec.get("index", False)))
 
-    _write_workbook(output_path)
     register_export(
         key=key,
         output_path=output_path,
@@ -3086,22 +2848,6 @@ def write_excel_export(
         formats=["xlsx"],
         manuscript_asset_name=manuscript_asset_name or inferred_asset_name,
     )
-    for alias_key in alias_keys or []:
-        alias_path, alias_scope, alias_asset_name = resolve_export_target(alias_key)
-        _write_workbook(alias_path)
-        register_export(
-            key=alias_key,
-            output_path=alias_path,
-            builder=builder or f"write_excel_export::{key}",
-            artifact_kind="excel",
-            scope=alias_scope,
-            sheets=[
-                {"sheet_name": str(spec["sheet_name"]), "index": bool(spec.get("index", False))}
-                for spec in sheet_specs
-            ],
-            formats=["xlsx"],
-            manuscript_asset_name=alias_asset_name,
-        )
     return output_path
 
 
@@ -3152,15 +2898,6 @@ ANALYSIS_HATCHES = ["////", "....", "xxxx", "\\\\\\\\", "----", "++++"]
 PH_BAND_ORDER = ["≥7.35", "7.30–7.34", "7.20–7.29", "<7.20"]
 FROZEN_PH_BAND_ORDER = ["<7.20", "7.20-7.24", "7.25-7.29", "7.30-7.34", "7.35-7.44", ">=7.45"]
 FROZEN_HCO3_BAND_ORDER = ["<22", "22-27", "28-33", ">=34"]
-ACID_BASE_STATE_ORDER = [
-    "acidemic with low HCO3",
-    "acidemic with reference HCO3",
-    "acidemic with elevated HCO3",
-    "non-acidemic with elevated HCO3",
-    "alkalemic with elevated HCO3",
-    "non-acidemic without elevated HCO3",
-    "indeterminate",
-]
 TIMING_ORDER = ["<6h", "6-24h", ">24h"]
 ROUTE_ORDER = ["ICD-positive", "Arterial (ABG)", "Venous (VBG)", "Other gas"]
 ACIDEMIA_TIMING_ORDER = ["Early acidemia", "Late acidemia", "No acidemia"]
@@ -3370,61 +3107,15 @@ SECONDARY_OUTPUT_FILENAMES = {
     "submission_manifest_csv": "submission_manifest.csv",
     "outputs_readme": "OUTPUTS_README.md",
     "acid_base_source_missingness": "Supplementary_Table_Acid_Base_Source_Missingness.xlsx",
-    "candidate_definition_summary": "Candidate_Definition_Yield_Composition.xlsx",
     "sensitivity_suite": "Sensitivity_Analysis_Suite.xlsx",
     "first_admission_sensitivity": "First_Admission_Sensitivity.xlsx",
     "timing_safeguard_rfv_comparison": "Timing_Safeguard_RFV_Comparison.xlsx",
     "imv_qualifying_gas_timing_sensitivity": "IMV_Qualifying_Gas_Timing_Sensitivity.xlsx",
     "imv_timing_manuscript_summary": "imv_timing_manuscript_summary.md",
     "prevalence_uncertainty": "Prevalence_Uncertainty.xlsx",
-    "ascertainment_flow_diagram": "Ascertainment_Flow_Diagram.png",
     "ascertainment_flow_workbook": "Ascertainment_Flow_Diagram_Summary.xlsx",
     "figure_manifest": "figure_manifest.csv",
-    "time_to_gas_plot": "Time_To_Gas_By_Symptom_Category.png",
-    "time_to_gas_workbook": "Time_To_Gas_By_Symptom_Category.xlsx",
-    "recognition_by_pco2_plot": "Recognition_By_PCO2.png",
-    "recognition_by_pco2_workbook": "Recognition_By_PCO2.xlsx",
-    "rfv_prevalence_by_comorbidity": "RFV_Prevalence_by_Comorbidity.xlsx",
-    "rfv_prevalence_by_comorbidity_heatmap": "RFV_Prevalence_by_Comorbidity_Heatmap.png",
-    "ascertainment_overlap_plot": "Ascertainment_Route_Overlap.png",
-    "ascertainment_overlap_workbook": "Ascertainment_Route_Overlap.xlsx",
-    "timing_acidemia_plot": "Acidemia_Timing_Prevalence.png",
-    "timing_acidemia_sensitivity_plot": "Sensitivity_First_Priority_RFV_Acidemia_Timing.png",
-    "timing_acidemia_workbook": "Acidemia_Timing_Prevalence.xlsx",
-    "acidemia_severity_plot": "Acidemia_Severity_Prevalence.png",
-    "acidemia_severity_sensitivity_plot": "Sensitivity_First_Priority_RFV_Acidemia_Severity.png",
-    "acidemia_severity_workbook": "Acidemia_Severity_Prevalence.xlsx",
-    "etiology_plot": "Etiology_Complaint_Composition.png",
-    "etiology_workbook": "Etiology_Complaint_Composition.xlsx",
-    "compensation_plot": "Compensation_By_Presentation.png",
-    "compensation_workbook": "Compensation_By_Presentation.xlsx",
-    "candidate_compensation_matrix_plot": "Candidate_Figure_Compensation_Matrix.png",
-    "candidate_compensation_matrix_workbook": "Candidate_Figure_Compensation_Matrix.xlsx",
-    "acuity_plot": "ED_Acuity_By_Presentation.png",
-    "acuity_workbook": "ED_Acuity_By_Presentation.xlsx",
-    "pco2_distribution_plot": "Qualifying_PCO2_Distribution_By_Site.png",
-    "pco2_distribution_workbook": "Qualifying_PCO2_Distribution_By_Site.xlsx",
-    "acid_base_plot": "Acid_Base_Distribution_By_Presentation.png",
-    "acid_base_workbook": "Acid_Base_Distribution_By_Presentation.xlsx",
-    "ventilation_regression_workbook": "Ventilation_Regression_Results.xlsx",
-    "ventilation_regression_table": "Ventilation_Regression_Publication_Table.xlsx",
-    "ventilation_regression_plot": "Ventilation_Regression_Forest.png",
-    "ventilation_strategy_by_ph_plot": "Ventilation_Strategy_By_pH.png",
-    "ventilation_strategy_by_route_plot": "Ventilation_Strategy_By_Route.png",
-    "outcomes_by_ph_workbook": "Clinical_Outcomes_By_pH.xlsx",
-    "outcomes_by_route_workbook": "Clinical_Outcomes_By_Route.xlsx",
-    "clinical_outcomes_by_ph_workbook": "Clinical_Outcomes_Detailed_By_pH.xlsx",
-    "clinical_outcomes_by_route_workbook": "Clinical_Outcomes_Detailed_By_Route.xlsx",
-    "clinical_outcomes_by_ph_plot": "Clinical_Outcomes_By_pH.png",
-    "clinical_outcomes_by_route_plot": "Clinical_Outcomes_By_Route.png",
-    "outcome_heatmap_summary": "Outcome_Heatmap_Summary.xlsx",
-    "outcome_rates_and_los_by_ph_plot": "Outcome_Rates_And_LOS_By_pH.png",
-    "outcome_rates_and_los_by_route_plot": "Outcome_Rates_And_LOS_By_Route.png",
-    "sensitivity_route_plot": "Sensitivity_First_Priority_RFV_Route_Prevalence.png",
-    "sensitivity_age_plot": "Sensitivity_First_Priority_RFV_Age_Prevalence.png",
     "sensitivity_table_2": "Sensitivity_Primary_Label_Table_2.xlsx",
-    "table_2_source_workbook": "Table_2_Source_Diagnostics.xlsx",
-    "baseline_characteristics_expanded": "Baseline_Characteristics_Expanded.xlsx",
 }
 
 FIGURE_SPECS = {
@@ -3526,146 +3217,6 @@ FIGURE_SPECS = {
         "order_rule": "prespecified temporal order: no observed IMV, qualifying gas before IMV, IMV before qualifying gas, timing indeterminate",
         "export_type": "double-column",
     },
-    "ascertainment_flow_diagram": {
-        "title": "Analytic cohort construction and mutually exclusive ascertainment strata",
-        "caption_stub": "Flow diagram showing the enrolled analytic cohort, overlapping ABG/VBG/ICD ascertainment indicators, and mutually exclusive gas-only, ICD-only, and both ICD + gas ascertainment strata.",
-        "comparison_statement": "Shows how the full ICD ∪ qualifying-gas analytic cohort partitions into gas-measured and administrative inclusion paths.",
-        "order_rule": "workflow order",
-        "export_type": "double-column",
-    },
-    "time_to_gas_plot": {
-        "title": "Time to first blood gas by presenting-concern category",
-        "caption_stub": "Median and interquartile range of time from ED arrival to first qualifying blood gas documentation, shown for grouped presenting-concern categories within the biochemical subset. This analysis describes timing of blood-gas documentation and should not be interpreted as diagnostic delay.",
-        "comparison_statement": "Compares blood-gas documentation timing across grouped presenting-concern categories.",
-        "order_rule": "ordered by median time to first qualifying blood gas documentation",
-        "export_type": "double-column",
-    },
-    "recognition_by_pco2_plot": {
-        "title": "ICD recognition versus pCO2 severity by presenting-concern category",
-        "caption_stub": "Matrix heatmap showing percent ICD-positive across qualifying pCO2 bins for grouped presenting-concern categories; ICD recognition is descriptive and should not be interpreted as diagnostic accuracy without chart review.",
-        "comparison_statement": "Shows how administrative recognition varies by CO2 severity and grouped presenting-concern category.",
-        "order_rule": "clinically ascending pCO2 bins",
-        "export_type": "double-column",
-    },
-    "ascertainment_overlap_plot": {
-        "title": "Expanded source-specific ascertainment overlap across ABG, VBG, ICD, and UNKNOWN-source gas",
-        "caption_stub": "Supplementary UpSet-style source-specific overlap summary showing ordered intersection counts across ABG, VBG, ICD, and UNKNOWN-source gas ascertainment sources. Figure 2 remains limited to ABG/VBG/ICD overlapping ascertainment indicators.",
-        "comparison_statement": "Shows where analytic cohort membership overlaps or remains unique across blood-gas source and ICD ascertainment sources, including UNKNOWN-source gas.",
-        "order_rule": "ordered by overlap count",
-        "export_type": "double-column",
-    },
-    "etiology_plot": {
-        "title": "Presenting-concern composition by hypercapnic respiratory failure etiology",
-        "caption_stub": "Small-multiple dot plots showing the percentage of presentations in each presenting-concern group across major etiologic strata.",
-        "comparison_statement": "Compares how presenting-concern groups vary across etiologic subgroups without requiring stacked-bar decoding.",
-        "order_rule": "presenting-concern panels in fixed RFV group order; etiologies in theoretical importance order",
-        "export_type": "double-column",
-    },
-    "compensation_plot": {
-        "title": "Presentation by compensation status",
-        "caption_stub": "Stacked binary composition of respiratory versus non-respiratory presentations across pH-based compensation strata.",
-        "comparison_statement": "Shows how respiratory presentation prevalence changes across compensation strata.",
-        "order_rule": "ordered by worsening acidemia severity",
-        "export_type": "single-column",
-    },
-    "candidate_compensation_matrix_plot": {
-        "title": "Grouped presenting-concern prevalence by descriptive acid-base evidence group",
-        "caption_stub": "Candidate matrix of grouped admission-level presenting-concern category prevalence across descriptive pH and bicarbonate evidence groups among blood-gas-ascertained admissions with available pH and QC-passing bicarbonate; percentages are multi-label and not mutually exclusive. Elevated bicarbonate is presented as descriptive evidence of acid-base compensation and should not be interpreted as definitive chronicity classification.",
-        "comparison_statement": "Compares presenting-concern prevalence across acidemic versus normal/alkalemic pH and low/normal versus elevated bicarbonate evidence groups.",
-        "order_rule": "RFV categories in fixed manuscript order; descriptive acid-base groups ordered by pH then bicarbonate threshold",
-        "export_type": "double-column",
-    },
-    "acuity_plot": {
-        "title": "Presentation by ED acuity",
-        "caption_stub": "Stacked binary composition of respiratory versus non-respiratory presentations across ED acuity strata.",
-        "comparison_statement": "Shows whether respiratory presentations cluster in higher-acuity ED visits.",
-        "order_rule": "ordered by acuity severity",
-        "export_type": "single-column",
-    },
-    "pco2_distribution_plot": {
-        "title": "Qualifying pCO2 distribution by sampling site",
-        "caption_stub": "Horizontal boxplots showing the distribution of qualifying pCO2 values by sampling site, annotated with median, interquartile range, and sample size.",
-        "comparison_statement": "Compares the central tendency and spread of qualifying pCO2 across arterial, venous, and other gas sources.",
-        "order_rule": "ordered by median pCO2",
-        "export_type": "single-column",
-    },
-    "acid_base_plot": {
-        "title": "Acid-base profile distributions in the biochemical subset",
-        "caption_stub": "Panelled bar plots showing the distribution of pH, bicarbonate, and lactate bands in the biochemical subset.",
-        "comparison_statement": "Summarizes the acid-base context accompanying qualifying hypercapnia.",
-        "order_rule": "clinically meaningful band order",
-        "export_type": "double-column",
-    },
-    "ventilation_regression_plot": {
-        "title": "Adjusted odds ratios for ventilation outcomes",
-        "caption_stub": "Forest plots showing adjusted odds ratios and 95% confidence intervals for invasive and non-invasive ventilation models.",
-        "comparison_statement": "Compares the adjusted association of presenting-concern group, pH band, and overlapping ascertainment indicators with ventilation outcomes.",
-        "order_rule": "model term importance",
-        "export_type": "double-column",
-    },
-    "ventilation_strategy_by_ph_plot": {
-        "title": "Ventilation strategy by acidemia severity",
-        "caption_stub": "Grouped bar chart showing IMV and NIV rates across pH severity bands.",
-        "comparison_statement": "Compares ventilation strategy choice across clinically ordered pH bands.",
-        "order_rule": "clinically descending pH band",
-        "export_type": "single-column",
-    },
-    "ventilation_strategy_by_route_plot": {
-        "title": "Ventilation strategy by ascertainment indicator",
-        "caption_stub": "Grouped bar chart showing IMV and NIV rates across ICD-positive, arterial, venous, and other-gas ascertainment indicators.",
-        "comparison_statement": "Compares ventilation strategy prevalence across analytic ascertainment indicators.",
-        "order_rule": "overlapping-indicator order",
-        "export_type": "single-column",
-    },
-    "clinical_outcomes_by_ph_plot": {
-        "title": "Ventilation and mortality by acidemia severity",
-        "caption_stub": "Grouped bar chart showing IMV, NIV, and in-hospital mortality rates across pH bands.",
-        "comparison_statement": "Compares major clinical outcomes across clinically ordered pH bands.",
-        "order_rule": "clinically descending pH band",
-        "export_type": "single-column",
-    },
-    "outcome_rates_and_los_by_ph_plot": {
-        "title": "Clinical outcomes by acidemia severity",
-        "caption_stub": "Two-panel summary showing ventilation and mortality rates separately from hospital length of stay across pH bands.",
-        "comparison_statement": "Separates rate comparisons from LOS so outcome intensity is not conflated across different measurement scales.",
-        "order_rule": "clinically descending pH band",
-        "export_type": "double-column",
-    },
-    "outcome_rates_and_los_by_route_plot": {
-        "title": "Clinical outcomes by ascertainment indicator",
-        "caption_stub": "Two-panel summary showing ventilation and mortality rates separately from hospital length of stay across overlapping ascertainment indicators.",
-        "comparison_statement": "Separates rate comparisons from LOS across ICD-positive and gas-source-defined overlapping indicator groups.",
-        "order_rule": "overlapping-indicator order",
-        "export_type": "double-column",
-    },
-    "sensitivity_route_plot": {
-        "title": "First-priority RFV assignment sensitivity across overlapping ascertainment indicators",
-        "caption_stub": "Sensitivity analysis: first-priority RFV only. Dot plots show admission-level presenting-concern prevalence across overlapping ascertainment indicators; admissions may contribute to more than one indicator panel, and percentages within each indicator panel sum to 100%.",
-        "comparison_statement": "Provides the first-priority RFV assignment sensitivity version of the overlapping-indicator prevalence comparison.",
-        "order_rule": "overlapping-indicator order",
-        "export_type": "single-column",
-    },
-    "sensitivity_age_plot": {
-        "title": "First-priority RFV assignment sensitivity across age groups",
-        "caption_stub": "Sensitivity analysis: first-priority RFV only. Dot plots show admission-level presenting-concern prevalence across age strata; percentages within each stratum sum to 100%.",
-        "comparison_statement": "Provides the first-priority RFV assignment sensitivity version of the age prevalence comparison.",
-        "order_rule": "ascending age order",
-        "export_type": "single-column",
-    },
-    "acidemia_severity_sensitivity_plot": {
-        "title": "First-priority RFV assignment sensitivity across acidemia severity",
-        "caption_stub": "Sensitivity analysis: first-priority RFV only. Dot plots show admission-level presenting-concern prevalence across pH severity bands; percentages within each stratum sum to 100%.",
-        "comparison_statement": "Provides the first-priority RFV assignment sensitivity version of the acidemia severity comparison.",
-        "order_rule": "clinically descending pH band",
-        "export_type": "single-column",
-    },
-    "timing_acidemia_sensitivity_plot": {
-        "title": "First-priority RFV assignment sensitivity across acidemia timing strata",
-        "caption_stub": "Sensitivity analysis: first-priority RFV only. Dot plots show admission-level presenting-concern prevalence across acidemia timing strata; percentages within each stratum sum to 100%.",
-        "comparison_statement": "Provides the first-priority RFV assignment sensitivity version of the acidemia timing comparison.",
-        "order_rule": "timing strata in workflow order",
-        "export_type": "single-column",
-    },
 }
 
 
@@ -3731,50 +3282,10 @@ def finish_axis(ax: plt.Axes, *, x_grid: bool = False, y_grid: bool = True) -> N
     finish_rr_axis(ax, x_grid=x_grid, y_grid=y_grid)
 
 
-def save_analysis_figure(
-    fig: plt.Figure,
-    filename: str | None = None,
-    *,
-    output_dir: Path = OUTPUT_DIR,
-    key: str | None = None,
-    builder: str | None = None,
-    scope: str = "analysis",
-    manuscript_asset_name: str | None = None,
-    pdf_companion: bool = True,
-    dpi: int = 300,
-) -> Path | None:
-    """Save an analysis figure, optionally register it, then display and close it."""
-
-    output_path = None
-    if filename:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        output_path = output_dir / filename
-        fig.savefig(output_path, dpi=dpi, bbox_inches="tight", facecolor="white")
-        formats = [output_path.suffix.lstrip(".")]
-        if pdf_companion and output_path.suffix.lower() == ".png":
-            pdf_path = output_path.with_suffix(".pdf")
-            fig.savefig(pdf_path, bbox_inches="tight", facecolor="white")
-            formats.append("pdf")
-        if key and builder:
-            register_export(
-                key=key,
-                output_path=output_path,
-                builder=builder,
-                artifact_kind="figure",
-                scope=scope,
-                formats=formats,
-                manuscript_asset_name=manuscript_asset_name,
-            )
-    plt.show()
-    plt.close(fig)
-    return output_path
-
-
 def save_and_render_figure(
     fig: plt.Figure,
     key: str,
     *,
-    alias_keys: list[str] | None = None,
     dpi: int = 300,
     bbox_inches: str | None = "tight",
     facecolor: str = "white",
@@ -3783,33 +3294,23 @@ def save_and_render_figure(
 
     output_path, scope, manuscript_asset_name = resolve_export_target(key)
 
-    def _save_one(destination_key: str, destination_path: Path) -> None:
-        if destination_path.suffix.lower() not in {".png", ".pdf"}:
-            raise ValueError(f"Figure key '{destination_key}' must resolve to a .png or .pdf artifact.")
-        destination_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(destination_path, dpi=dpi, bbox_inches=bbox_inches, facecolor=facecolor)
-        formats = [destination_path.suffix.lstrip(".")]
-        if destination_path.suffix.lower() == ".png":
-            pdf_path = destination_path.with_suffix(".pdf")
-            fig.savefig(pdf_path, bbox_inches=bbox_inches, facecolor=facecolor)
-            formats.append("pdf")
-        _, destination_scope, destination_asset_name = resolve_export_target(destination_key)
-        register_export(
-            key=destination_key,
-            output_path=destination_path,
-            builder=f"save_and_render_figure::{key}",
-            artifact_kind="figure",
-            scope=destination_scope,
-            formats=formats,
-            manuscript_asset_name=destination_asset_name,
-        )
-
     if output_path.suffix.lower() not in {".png", ".pdf"}:
         raise ValueError(f"Figure key '{key}' must resolve to a .png or .pdf artifact.")
-    _save_one(key, output_path)
-    for alias_key in alias_keys or []:
-        alias_path, _, _ = resolve_export_target(alias_key)
-        _save_one(alias_key, alias_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=dpi, bbox_inches=bbox_inches, facecolor=facecolor)
+    formats = [output_path.suffix.lstrip(".")]
+    if output_path.suffix.lower() == ".png":
+        fig.savefig(output_path.with_suffix(".pdf"), bbox_inches=bbox_inches, facecolor=facecolor)
+        formats.append("pdf")
+    register_export(
+        key=key,
+        output_path=output_path,
+        builder=f"save_and_render_figure::{key}",
+        artifact_kind="figure",
+        scope=scope,
+        formats=formats,
+        manuscript_asset_name=manuscript_asset_name,
+    )
     plt.show()
     plt.close(fig)
     return output_path
@@ -3977,80 +3478,6 @@ def get_figure_size(
         else ANALYSIS_FIGURE_STYLE["single_column"]
     )
     return width, height or default_height
-
-
-def add_bar_hatches(ax: plt.Axes, hatches: list[str]) -> None:
-    """Apply deterministic hatching across bar artists for grayscale-safe reading."""
-
-    for index, patch in enumerate(ax.patches):
-        patch.set_hatch(hatches[index % len(hatches)])
-
-
-def plot_panelled_lollipop(
-    plot_df: pd.DataFrame,
-    *,
-    facet_order: list[str],
-    category_order: list[str],
-    title: str,
-    x_label: str,
-    filename: str | None = None,
-    panel_titles: dict[str, str] | None = None,
-) -> Path | None:
-    """Render one small-multiple lollipop comparison figure."""
-
-    category_order = maybe_order_rfv_categories(category_order)
-    n_panels = len(facet_order)
-    ncols = min(3, n_panels)
-    nrows = int(np.ceil(n_panels / ncols))
-    fig, axes = plt.subplots(
-        nrows,
-        ncols,
-        figsize=ANALYSIS_FIGURE_STYLE["double_column"],
-        sharex=True,
-        sharey=False,
-    )
-    axes = np.atleast_1d(axes).ravel()
-    max_value = max(35.0, float(plot_df.reindex(index=facet_order, columns=category_order, fill_value=0).max().max()) + 6.0)
-
-    for axis_index, facet in enumerate(facet_order):
-        axis = axes[axis_index]
-        series = plot_df.loc[facet, category_order].reindex(category_order[::-1]).fillna(0)
-        y_positions = np.arange(len(series))
-        axis.hlines(y=y_positions, xmin=0, xmax=series.to_numpy(), color=ANALYSIS_COLORS["neutral_light"], linewidth=2.0)
-        for category, x_value, y_value in zip(series.index, series.to_numpy(), y_positions, strict=False):
-            axis.plot(
-                x_value,
-                y_value,
-                linestyle="none",
-                marker=SERIES_MARKERS.get(category, "o"),
-                color=rfv_display_color(category),
-                markersize=6.5,
-            )
-            axis.text(
-                x_value + 0.5,
-                y_value,
-                format_figure_pct(x_value),
-                va="center",
-                ha="left",
-                fontsize=ANALYSIS_FIGURE_STYLE["annotation_size"],
-            )
-        axis.set_title(panel_titles.get(facet, facet) if panel_titles else facet, fontweight="normal")
-        axis.set_xlim(0, max_value)
-        axis.set_xlabel("")
-        finish_axis(axis, x_grid=True, y_grid=False)
-        if axis_index % ncols == 0:
-            axis.set_yticks(y_positions)
-            axis.set_yticklabels(series.index)
-        else:
-            axis.set_yticks(y_positions)
-            axis.set_yticklabels([])
-
-    for axis in axes[n_panels:]:
-        axis.axis("off")
-
-    fig.supxlabel(x_label, y=0.03, fontsize=ANALYSIS_FIGURE_STYLE["label_size"])
-    fig.subplots_adjust(left=0.23, right=0.98, top=0.94, bottom=0.11, wspace=0.18, hspace=0.28)
-    return save_analysis_figure(fig, filename)
 
 
 def draw_flow_box(
@@ -4474,7 +3901,6 @@ def render_manuscript_prevalence_panels(
     key: str,
     ci_lower_df: pd.DataFrame | None = None,
     ci_upper_df: pd.DataFrame | None = None,
-    alias_keys: list[str] | None = None,
     title: str,
     facet_label_map: dict[str, str] | None = None,
     facet_strip_label_map: dict[str, str] | None = None,
@@ -4485,6 +3911,7 @@ def render_manuscript_prevalence_panels(
     strip_text: str | None = None,
     muted_marks: bool = False,
     emphasize_ci: bool = False,
+    double_column: bool | None = None,
     height: float = 6.1,
 ) -> Path:
     """Render one manuscript prevalence figure with consistent category order and x-limits."""
@@ -4504,7 +3931,10 @@ def render_manuscript_prevalence_panels(
             label_bound_max = max(label_bound_max, ci_max)
     if np.isfinite(label_bound_max):
         x_max = max(x_max, float(np.ceil((label_bound_max + label_x_padding + 5.0) / 5.0) * 5.0))
-    fig, axes = plt.subplots(1, len(facet_order), figsize=get_figure_size(key, height=height), sharex=True, sharey=True)
+    fig, axes = plt.subplots(
+        1, len(facet_order), figsize=get_figure_size(key, double_column=double_column, height=height),
+        sharex=True, sharey=True,
+    )
     axes = np.atleast_1d(axes).ravel()
     for axis_index, facet in enumerate(facet_order):
         axis = axes[axis_index]
@@ -4614,7 +4044,7 @@ def render_manuscript_prevalence_panels(
         )
     fig.supxlabel("Percent of admissions", y=0.04, fontsize=ANALYSIS_FIGURE_STYLE["label_size"])
     fig.subplots_adjust(left=0.24, right=0.98, top=0.82 if strip_text else 0.88, bottom=0.13, wspace=0.18)
-    return save_and_render_figure(fig, key, alias_keys=alias_keys)
+    return save_and_render_figure(fig, key)
 
 
 def render_imv_timing_prevalence_panels(
@@ -4906,7 +4336,6 @@ def render_ph_severity_profile_panels(
     key: str,
     ci_lower_df: pd.DataFrame | None = None,
     ci_upper_df: pd.DataFrame | None = None,
-    alias_keys: list[str] | None = None,
     highlight_categories: set[str],
     y_max: float,
     height: float = 7.2,
@@ -5020,7 +4449,7 @@ def render_ph_severity_profile_panels(
     fig.supxlabel("Acidemia severity stratum", y=0.04, fontsize=ANALYSIS_FIGURE_STYLE["label_size"])
     fig.supylabel("Percent of admissions", x=0.015, fontsize=ANALYSIS_FIGURE_STYLE["label_size"])
     fig.subplots_adjust(left=0.08, right=0.975, top=0.91, bottom=0.20, wspace=0.18, hspace=0.70)
-    return save_and_render_figure(fig, key, alias_keys=alias_keys)
+    return save_and_render_figure(fig, key)
 
 
 def render_bicarbonate_profile_panels(
@@ -5112,65 +4541,6 @@ def render_bicarbonate_profile_panels(
     return save_and_render_figure(fig, key)
 
 
-def render_compensation_matrix_heatmap(
-    matrix_df: pd.DataFrame,
-    *,
-    group_order: list[str],
-    group_sizes: dict[str, int],
-    key: str,
-    height: float = 4.8,
-) -> Path:
-    """Render the candidate pH-by-bicarbonate compensation matrix as a heatmap."""
-
-    category_order = ordered_rfv_display_categories(RFV_GROUP_ORDER)
-    value_matrix = matrix_df.reindex(index=category_order, columns=group_order, fill_value=0).fillna(0)
-    column_label_map = {
-        "Acidemic, HCO3 <28": "Acidemic\nHCO3 <28",
-        "Acidemic, HCO3 ≥28": "Acidemic\nHCO3 ≥28",
-        "Normal/alkalemic, HCO3 <28": "Normal/alkalemic\nHCO3 <28",
-        "Normal/alkalemic, HCO3 ≥28": "Normal/alkalemic\nHCO3 ≥28",
-    }
-    column_labels = [
-        f"{column_label_map.get(group_name, group_name)}\nN={format_figure_n(group_sizes.get(group_name, 0))}"
-        for group_name in group_order
-    ]
-    cell_labels = value_matrix.apply(lambda column: column.map(format_figure_pct))
-    compensation_matrix_cmap = LinearSegmentedColormap.from_list(
-        "candidate_compensation_matrix_blue",
-        ["#F4F7FC", "#CEDFFE", "#A3BEFA", "#5477C4", "#2E4780"],
-    )
-    vmax = max(55.0, float(np.nanmax(value_matrix.to_numpy(dtype=float))))
-
-    fig, ax = plt.subplots(figsize=get_figure_size(key, height=height))
-    sns.heatmap(
-        value_matrix,
-        ax=ax,
-        cmap=compensation_matrix_cmap,
-        vmin=0.0,
-        vmax=vmax,
-        annot=cell_labels.to_numpy(),
-        fmt="",
-        cbar=False,
-        linewidths=0.8,
-        linecolor="white",
-        annot_kws={
-            "fontsize": ANALYSIS_FIGURE_STYLE["annotation_size"],
-            "fontweight": "bold",
-        },
-    )
-    ax.set_xticklabels(column_labels, rotation=0, ha="center")
-    ax.set_yticklabels(value_matrix.index, rotation=0)
-    ax.set_xlabel("Descriptive acid-base group")
-    ax.set_ylabel("Grouped presenting-concern category")
-    ax.tick_params(axis="both", length=0)
-    for spine in ax.spines.values():
-        spine.set_visible(False)
-    for text, cell_value in zip(ax.texts, value_matrix.to_numpy(dtype=float).ravel(), strict=False):
-        text.set_color("white" if cell_value >= 35.0 else ANALYSIS_COLORS["dark"])
-    fig.subplots_adjust(left=0.26, right=0.98, top=0.92, bottom=0.18)
-    return save_and_render_figure(fig, key)
-
-
 def render_recognition_by_pco2_heatmap(
     percent_matrix: pd.DataFrame,
     *,
@@ -5179,7 +4549,6 @@ def render_recognition_by_pco2_heatmap(
     pco2_order: list[str],
     pco2_group_sizes: dict[str, int],
     key: str,
-    alias_keys: list[str] | None = None,
     height: float = 5.4,
 ) -> Path:
     """Render ICD recognition by PCO2 stratum as a compact grouped-category matrix."""
@@ -5231,120 +4600,7 @@ def render_recognition_by_pco2_heatmap(
     for text, cell_value in zip(ax.texts, value_matrix.to_numpy(dtype=float).ravel(), strict=False):
         text.set_color(readable_text_color_for_cmap_value(cell_value, cmap_name="cividis"))
     fig.subplots_adjust(left=0.25, right=0.985, top=0.92, bottom=0.15)
-    return save_and_render_figure(fig, key, alias_keys=alias_keys)
-
-
-def direct_label_lines(
-    ax: plt.Axes,
-    x_positions: np.ndarray,
-    series_specs: list[dict[str, object]],
-    *,
-    x_pad: float = 0.3,
-) -> None:
-    """Label the final visible point of each line directly on the plotting area."""
-
-    valid_specs: list[dict[str, object]] = []
-    for spec in series_specs:
-        y_values = np.asarray(spec["y_values"], dtype=float)
-        valid_idx = np.where(np.isfinite(y_values))[0]
-        if len(valid_idx) == 0:
-            continue
-        last_idx = int(valid_idx[-1])
-        valid_specs.append(
-            {
-                "label": str(spec["label"]),
-                "color": str(spec["color"]),
-                "x_value": float(x_positions[last_idx]),
-                "y_value": float(y_values[last_idx]),
-            }
-        )
-
-    if not valid_specs:
-        return
-
-    y_min, y_max = ax.get_ylim()
-    min_gap = max((y_max - y_min) * 0.05, 1.0)
-    valid_specs = sorted(valid_specs, key=lambda item: item["y_value"])
-    last_y = None
-    for spec in valid_specs:
-        adjusted_y = spec["y_value"]
-        if last_y is not None and adjusted_y - last_y < min_gap:
-            adjusted_y = last_y + min_gap
-        spec["adjusted_y"] = adjusted_y
-        last_y = adjusted_y
-
-    ax.set_xlim(x_positions.min() - 0.15, x_positions.max() + x_pad + 0.25)
-    for spec in valid_specs:
-        ax.plot(
-            [spec["x_value"], spec["x_value"] + x_pad * 0.7],
-            [spec["y_value"], spec["adjusted_y"]],
-            color=spec["color"],
-            linewidth=1.0,
-        )
-        ax.text(
-            spec["x_value"] + x_pad,
-            spec["adjusted_y"],
-            spec["label"],
-            color=spec["color"],
-            fontsize=ANALYSIS_FIGURE_STYLE["annotation_size"],
-            va="center",
-            ha="left",
-            fontweight="bold",
-            bbox={"facecolor": "white", "edgecolor": "none", "pad": 0.2},
-        )
-
-
-def plot_forest_axis(
-    axis: plt.Axes,
-    forest_df: pd.DataFrame,
-    *,
-    title: str,
-    x_label: str = "Odds ratio (95% CI)",
-    label_map: dict[str, str] | None = None,
-    color: str | None = None,
-) -> None:
-    """Draw one compact forest plot with numeric odds-ratio annotations."""
-
-    forest_df = forest_df.copy().drop(index="Intercept", errors="ignore")
-    if label_map is not None:
-        forest_df.index = forest_df.index.map(lambda value: label_map.get(value, value))
-    interval_low = "CI_lo" if "CI_lo" in forest_df.columns else "LCI"
-    interval_high = "CI_hi" if "CI_hi" in forest_df.columns else "UCI"
-    forest_df = forest_df.dropna(subset=["OR", interval_low, interval_high])
-    draw_color = color or ANALYSIS_COLORS["dark"]
-    y_positions = np.arange(len(forest_df))
-    axis.errorbar(
-        forest_df["OR"],
-        y_positions,
-        xerr=[forest_df["OR"] - forest_df[interval_low], forest_df[interval_high] - forest_df["OR"]],
-        fmt="o",
-        color=draw_color,
-        ecolor=draw_color,
-        capsize=4,
-        markersize=7,
-        linewidth=1.6,
-    )
-    axis.axvline(1, color=ANALYSIS_COLORS["mid"], linestyle="--", linewidth=1.1)
-    axis.set_yticks(y_positions)
-    axis.set_yticklabels(forest_df.index)
-    axis.invert_yaxis()
-    axis.set_xscale("log")
-    axis.set_xlabel(x_label)
-    axis.set_title(title)
-    finish_axis(axis, x_grid=True, y_grid=False)
-
-    x_right = float(forest_df[interval_high].max()) * 2.15
-    x_left = max(float(forest_df[interval_low].min()) * 0.85, 0.1)
-    axis.set_xlim(x_left, x_right)
-    for y_pos, (_, row) in zip(y_positions, forest_df.iterrows(), strict=False):
-        axis.text(
-            float(row[interval_high]) * 1.12,
-            y_pos,
-            f'{row["OR"]:.2f} [{row[interval_low]:.2f}, {row[interval_high]:.2f}]',
-            va="center",
-            ha="left",
-            fontsize=ANALYSIS_FIGURE_STYLE["annotation_size"],
-        )
+    return save_and_render_figure(fig, key)
 
 
 def write_figure_manifest(denominator_map: dict[str, int]) -> Path:
@@ -5388,17 +4644,24 @@ def write_figure_manifest(denominator_map: dict[str, int]) -> Path:
 SUBMISSION_ASSET_DIRNAME = "submission_assets"
 SUBMISSION_ASSET_MANIFEST_FILENAME = "submission_assets_manifest.csv"
 SUBMISSION_OPTIONAL_MISSING_FILENAME = "submission_asset_optional_missing.csv"
-SUBMISSION_OPTIONAL_UPSTREAM_FILENAMES = frozenset(
-    {
-        "Table S1.xlsx",
-    }
-)
-UPSTREAM_METHODS_SUPPLEMENT_TABLE_FILENAMES = frozenset(
-    {
-        "Rater_Benchmark_Supplement_Tables.xlsx",
-        "NLP_Classifier_Supplement_Tables.xlsx",
-    }
-)
+# Select the submission sheets explicitly from workbooks with private or provisional material.
+SUBMISSION_OPTIONAL_UPSTREAM_FILENAMES = frozenset({
+    "NLP_Classifier_Supplement_Tables.xlsx", "Rater_Benchmark_Supplement_Tables.xlsx",
+})
+SUBMISSION_SHEETS = {
+    "Sensitivity_Analysis_Suite.xlsx": (
+        "Denominator_Audit", "Gas_Source", "Administrative_Exclusion",
+        "First_Admission_Grouped", "First_Admission_Counts", "Timing_Denominators",
+    ),
+    "NLP_Classifier_Supplement_Tables.xlsx": (
+        "classifier_config", "prototype_metadata", "normalization_resources",
+    ),
+    "Rater_Benchmark_Supplement_Tables.xlsx": (
+        "grouped_mapping", "matched_denominators", "headline_metrics", "set_agreement_ci",
+        "per_category_metrics", "per_category_ci", "confusion_canonical", "confusion_grouped",
+        "grouped_confusion_key", "benchmark_notes",
+    ),
+}
 SUBMISSION_SOURCE_NOTEBOOK = "Hypercap CC NLP Analysis.qmd"
 SUBMISSION_CANONICAL_SOURCE_DATA_FILE = CANONICAL_NLP_FILENAME
 SUBMISSION_LABEL_TO_FIGURE_KEY = {
@@ -5426,47 +4689,7 @@ SUBMISSION_TABLE_SPECS = {
         "title": "NLP-derived NHAMCS RFV category prevalence",
         "intended_caption": "Admission-level multi-label NHAMCS RFV category prevalence in the analytic cohort. Counts and percentages reflect admissions with each RFV category; categories are not mutually exclusive, and 95% confidence intervals use patient-cluster bootstrap.",
     },
-    "Supplementary Table S1": {
-        "title": "Raw triage chief complaint field entries",
-        "intended_caption": "Most frequent raw triage chief complaint field entries in the analytic cohort.",
-    },
 }
-SUBMISSION_REQUIRED_FILENAMES = frozenset(
-    {
-        "Figure_1.pdf",
-        "Figure_1.png",
-        "Figure_2.pdf",
-        "Figure_2.png",
-        "Figure_3.pdf",
-        "Figure_3.png",
-        "Figure_4.pdf",
-        "Figure_4.png",
-        "Table_1_submission.xlsx",
-        "Table_2_submission.xlsx",
-        "Figure_S1.pdf",
-        "Figure_S1.png",
-        "Figure_S2.pdf",
-        "Figure_S2.png",
-        "Figure_S3.pdf",
-        "Figure_S3.png",
-        "Figure_S4.pdf",
-        "Figure_S4.png",
-        "Figure_S5.pdf",
-        "Figure_S5.png",
-        "Figure_S6.pdf",
-        "Figure_S6.png",
-        "Figure_S7.pdf",
-        "Figure_S7.png",
-        "Figure_S8.pdf",
-        "Figure_S8.png",
-        "Figure_S9.pdf",
-        "Figure_S9.png",
-        "Figure_S10.pdf",
-        "Figure_S10.png",
-        "Figure_S10_source.xlsx",
-        "IMV_Qualifying_Gas_Timing_Sensitivity.xlsx",
-    }
-)
 SUBMISSION_FORBIDDEN_ASSET_PATTERNS = (
     r"Clinical_Outcomes",
     r"Outcome_Rates",
@@ -5524,115 +4747,79 @@ def submission_asset_spec(
     }
 
 
-def submission_figure_metadata(manuscript_label: str) -> tuple[str, str]:
-    """Return title and caption text for one figure label."""
-
-    figure_key = SUBMISSION_LABEL_TO_FIGURE_KEY[manuscript_label]
-    spec = FIGURE_SPECS[figure_key]
-    return str(spec["title"]), str(spec["caption_stub"])
-
-
 def build_submission_asset_allowlist() -> list[dict[str, object]]:
     """Return the explicit clean submission-asset bundle contract."""
 
-    main_display_assets = [
-        ("Figure 1.pdf", "Figure_1.pdf", "Figure 1", "figure", ""),
-        ("Figure 1.pdf", "Figure_1.png", "Figure 1", "figure", "pdf_to_png"),
-        ("Figure 2.pdf", "Figure_2.pdf", "Figure 2", "figure", ""),
-        ("Figure 2.png", "Figure_2.png", "Figure 2", "figure", ""),
-        ("Figure 3.pdf", "Figure_3.pdf", "Figure 3", "figure", ""),
-        ("Figure 3.png", "Figure_3.png", "Figure 3", "figure", ""),
-        ("Figure 4.pdf", "Figure_4.pdf", "Figure 4", "figure", ""),
-        ("Figure 4.png", "Figure_4.png", "Figure 4", "figure", ""),
-        ("Table 1.xlsx", "Table_1_submission.xlsx", "Table 1", "table", ""),
-        ("Table 2.xlsx", "Table_2_submission.xlsx", "Table 2", "table", ""),
-    ]
-    supplement_display_assets = [
-        ("Figure S1.pdf", "Figure_S1.pdf", "Figure S1", "figure"),
-        ("Figure S1.png", "Figure_S1.png", "Figure S1", "figure"),
-        ("Figure S2.pdf", "Figure_S2.pdf", "Figure S2", "figure"),
-        ("Figure S2.png", "Figure_S2.png", "Figure S2", "figure"),
-        ("Figure S3.pdf", "Figure_S3.pdf", "Figure S3", "figure"),
-        ("Figure S3.png", "Figure_S3.png", "Figure S3", "figure"),
-        ("Figure S4.pdf", "Figure_S4.pdf", "Figure S4", "figure"),
-        ("Figure S4.png", "Figure_S4.png", "Figure S4", "figure"),
-        ("Figure S5.pdf", "Figure_S5.pdf", "Figure S5", "figure"),
-        ("Figure S5.png", "Figure_S5.png", "Figure S5", "figure"),
-        ("Figure S6.pdf", "Figure_S6.pdf", "Figure S6", "figure"),
-        ("Figure S6.png", "Figure_S6.png", "Figure S6", "figure"),
-        ("Figure S7.pdf", "Figure_S7.pdf", "Figure S7", "figure"),
-        ("Figure S7.png", "Figure_S7.png", "Figure S7", "figure"),
-        ("Figure S8.pdf", "Figure_S8.pdf", "Figure S8", "figure"),
-        ("Figure S8.png", "Figure_S8.png", "Figure S8", "figure"),
-        ("Figure S9.pdf", "Figure_S9.pdf", "Figure S9", "figure"),
-        ("Figure S9.png", "Figure_S9.png", "Figure S9", "figure"),
-        ("Figure S10.pdf", "Figure_S10.pdf", "Figure S10", "figure"),
-        ("Figure S10.png", "Figure_S10.png", "Figure S10", "figure"),
-        ("Table S1.xlsx", "Supplementary_Table_S1.xlsx", "Supplementary Table S1", "table"),
-    ]
-
-    rows: list[dict[str, object]] = []
-    for source_filename, file_name, manuscript_label, asset_type, conversion in main_display_assets:
-        if asset_type == "figure":
-            title, intended_caption = submission_figure_metadata(manuscript_label)
-        else:
-            table_spec = SUBMISSION_TABLE_SPECS[manuscript_label]
-            title = table_spec["title"]
-            intended_caption = table_spec["intended_caption"]
-        rows.append(
-            submission_asset_spec(
-                source_filename,
-                file_name=file_name,
-                manuscript_label=manuscript_label,
-                main_or_supplement="main",
-                title=title,
-                intended_caption=intended_caption,
-                asset_type=asset_type,
-                conversion=conversion,
-            )
-        )
-    for source_filename, file_name, manuscript_label, asset_type in supplement_display_assets:
-        if asset_type == "figure":
-            title, intended_caption = submission_figure_metadata(manuscript_label)
-        else:
-            table_spec = SUBMISSION_TABLE_SPECS[manuscript_label]
-            title = table_spec["title"]
-            intended_caption = table_spec["intended_caption"]
-        rows.append(
-            submission_asset_spec(
-                source_filename,
-                file_name=file_name,
-                manuscript_label=manuscript_label,
-                main_or_supplement="supplement",
-                title=title,
-                intended_caption=intended_caption,
-                asset_type=asset_type,
-                required_asset=source_filename != "Table S1.xlsx",
-            )
-        )
-    figure_s10_title, figure_s10_caption = submission_figure_metadata("Figure S10")
-    rows.extend(
-        [
-            submission_asset_spec(
-                "Figure S10.xlsx",
-                file_name="Figure_S10_source.xlsx",
-                manuscript_label="Figure S10 source data",
-                main_or_supplement="supplement",
-                title=f"{figure_s10_title} - aggregate source data",
-                intended_caption=figure_s10_caption,
-                asset_type="figure_source",
+    rows = []
+    for label, key in SUBMISSION_LABEL_TO_FIGURE_KEY.items():
+        stem = label.replace(" ", "_")
+        spec = FIGURE_SPECS[key]
+        section = "supplement" if label.startswith("Figure S") else "main"
+        for extension in ("pdf", "png"):
+            convert_pdf = label == "Figure 1" and extension == "png"
+            source_extension = "pdf" if convert_pdf else extension
+            rows.append(submission_asset_spec(
+                f"{label}.{source_extension}", file_name=f"{stem}.{extension}",
+                manuscript_label=label, main_or_supplement=section, title=spec["title"],
+                intended_caption=spec["caption_stub"], asset_type="figure",
+                conversion="pdf_to_png" if convert_pdf else "",
+            ))
+        source_key = key.removesuffix("_png") + "_xlsx"
+        if source_key in MANUSCRIPT_ASSET_FILENAMES:
+            source = MANUSCRIPT_ASSET_FILENAMES[source_key]
+            rows.append(submission_asset_spec(
+                source, file_name=f"{stem}_source.xlsx", manuscript_label=f"{label} source data",
+                main_or_supplement=section, title=f"{spec['title']} - aggregate source data",
+                intended_caption=spec["caption_stub"], asset_type="figure_source",
+                source_data_file=source,
+            ))
+    for label, spec in SUBMISSION_TABLE_SPECS.items():
+        rows.append(submission_asset_spec(
+            f"{label}.xlsx", file_name=f"{label.replace(' ', '_')}_submission.xlsx",
+            manuscript_label=label, main_or_supplement="main", title=spec["title"],
+            intended_caption=spec["intended_caption"], asset_type="table",
+        ))
+    supporting_workbooks = {
+        "IMV_Qualifying_Gas_Timing_Sensitivity.xlsx": (
+            "IMV timing sensitivity workbook", "Observed IMV timing, RFV prevalence and paired contrasts."
+        ),
+        "First_Admission_Sensitivity.xlsx": (
+            "First-admission sensitivity", "RFV prevalence restricted to the first eligible admission per patient."
+        ),
+        "Timing_Safeguard_RFV_Comparison.xlsx": (
+            "Early gas sensitivity", "RFV prevalence across the existing timing and ascertainment cohorts."
+        ),
+        "Sensitivity_Analysis_Suite.xlsx": (
+            "Ascertainment sensitivity results", "Denominators, gas source, administrative exclusions, first admission and early gas timing."
+        ),
+        "Supplementary_Table_Acid_Base_Source_Missingness.xlsx": (
+            "Acid-base source and missingness", "Availability of gas measurements and definitions of pH and bicarbonate bands."
+        ),
+    }
+    for filename, (title, caption) in supporting_workbooks.items():
+        rows.append(submission_asset_spec(
+            filename, file_name=filename, manuscript_label=title, main_or_supplement="supplement",
+            title=title, intended_caption=caption, asset_type="analysis_workbook",
+            conversion="selected_sheets" if filename in SUBMISSION_SHEETS else "",
+        ))
+    for filename, component, producer, notebook in (
+        ("NLP_Classifier_Supplement_Tables.xlsx", "Classifier", "classifier", "Hypercap CC NLP Classifier.qmd"),
+        ("Rater_Benchmark_Supplement_Tables.xlsx", "Validation", "rater", "Rater Agreement Analysis.qmd"),
+    ):
+        title = f"Appendix 1 {component.lower()} tables"
+        spec = submission_asset_spec(
+            filename, file_name=f"Appendix_1_{component}.xlsx", manuscript_label=title,
+            main_or_supplement="supplement", title=title, intended_caption=(
+                "Classifier configuration, category definitions and normalization resources."
+                if producer == "classifier" else
+                "Adjudicated benchmark denominators, agreement and class-specific results. "
+                "Class-specific F1 values await correction in Ticket 02."
             ),
-            submission_asset_spec(
-                "IMV_Qualifying_Gas_Timing_Sensitivity.xlsx",
-                file_name="IMV_Qualifying_Gas_Timing_Sensitivity.xlsx",
-                manuscript_label="IMV timing sensitivity workbook",
-                main_or_supplement="supplement",
-                title="IMV timing relative to the qualifying gas sensitivity analysis",
-                intended_caption="Aggregate group yields, characteristics, RFV prevalence estimates, paired nested-cohort contrasts, source audit, and definitions.",
-                asset_type="analysis_workbook",
-            ),
-        ]
-    )
+            source_data_file=filename, asset_type="methods_tables", conversion="selected_sheets",
+            required_asset=False, producer_stage=producer,
+        )
+        spec["source_notebook"] = notebook
+        rows.append(spec)
     return rows
 
 
@@ -5668,7 +4855,10 @@ def validate_submission_asset_bundle(
             f"submission_assets file mismatch: expected {sorted(expected_with_manifest)}, got {sorted(actual_files)}"
         )
 
-    missing_required_files = sorted(SUBMISSION_REQUIRED_FILENAMES.difference(expected_files))
+    required_files = {
+        spec["file_name"] for spec in build_submission_asset_allowlist() if spec["required_asset"]
+    }
+    missing_required_files = sorted(required_files.difference(expected_files))
     if missing_required_files:
         raise AssertionError(f"submission_assets missing required files: {missing_required_files}")
 
@@ -5727,6 +4917,34 @@ def validate_submission_asset_bundle(
         raise ValueError(f"Optional-missing asset audit has unsupported reasons: {unexpected_reasons}")
 
 
+def copy_aggregate_sheets(source_path: Path, destination_path: Path, sheet_names: Iterable[str]) -> None:
+    """Write only the selected aggregate cell values into a fresh workbook."""
+    from openpyxl import Workbook
+
+    restricted = {
+        "subject_id", "hadm_id", "ed_stay_id", "stay_id", "annotation_row_id",
+        "encounter_id", "ed_triage_cc", "chiefcomplaint", "chief_complaint",
+        "chief_complaint_redacted", "raw_presenting_concern",
+    }
+    source = load_workbook(source_path, read_only=True, data_only=True)
+    output = Workbook()
+    output.remove(output.active)
+    try:
+        for name in sheet_names:
+            rows = iter(source[name].values)
+            header = next(rows)
+            if restricted.intersection(str(value).strip().lower() for value in header):
+                raise ValueError(f"Restricted fields in aggregate sheet {name}")
+            target = output.create_sheet(name)
+            target.append(header)
+            for row in rows:
+                target.append(row)
+        output.save(destination_path)
+    finally:
+        source.close()
+        output.close()
+
+
 def build_submission_asset_bundle(
     output_dir: Path = OUTPUT_DIR,
 ) -> tuple[Path, Path, pd.DataFrame, Path | None, pd.DataFrame]:
@@ -5735,6 +4953,9 @@ def build_submission_asset_bundle(
     def _copy_submission_asset(source_path: Path, destination_path: Path, conversion: str) -> None:
         if conversion == "":
             shutil.copy2(source_path, destination_path)
+            return
+        if conversion == "selected_sheets":
+            copy_aggregate_sheets(source_path, destination_path, SUBMISSION_SHEETS[source_path.name])
             return
         if conversion != "pdf_to_png":
             raise ValueError(f"Unsupported submission asset conversion: {conversion}")
@@ -5878,18 +5099,16 @@ def build_submission_manifest(
         "Figure S10": "blood-gas-positive admissions partitioned by observed IMV timing relative to the qualifying gas",
         "Table 1": "broad EHR hypercapnia cohort and mutually exclusive ascertainment strata",
         "Table 2": "broad EHR hypercapnia cohort",
-        "Supplementary Table S1": "broad EHR hypercapnia cohort",
     }
     label_to_rfv_definition = {
         "Table 2": "multi-label canonical RFV prevalence",
-        "Supplementary Table S1": "raw triage chief complaint entries",
     }
     default_rfv_definition = "multi-label grouped RFV prevalence unless noted"
     first_priority_labels = {"Figure S2", "Figure S3", "Figure S4", "Figure S5"}
     rows = []
     for row in submission_asset_manifest.itertuples(index=False):
         manuscript_label = str(row.manuscript_label)
-        figure_key = SUBMISSION_LABEL_TO_FIGURE_KEY.get(manuscript_label)
+        figure_key = SUBMISSION_LABEL_TO_FIGURE_KEY.get(manuscript_label.removesuffix(" source data"))
         if manuscript_label in first_priority_labels:
             rfv_definition = "first-priority grouped RFV sensitivity"
         else:
@@ -5900,7 +5119,7 @@ def build_submission_manifest(
                 "artifact_title": str(row.title),
                 "source_script": str(row.source_notebook),
                 "source_data": str(row.source_data_file),
-                "cohort_denominator": label_to_denominator.get(manuscript_label, "see source workbook"),
+                "cohort_denominator": label_to_denominator.get(manuscript_label.removesuffix(" source data"), "see source workbook"),
                 "cohort_denominator_n": int(figure_denominator_map.get(figure_key, 0)) if figure_key else pd.NA,
                 "rfv_definition": rfv_definition,
                 "gas_definition": "ICD-positive OR qualifying gas; ABG >=45, VBG >=50, UNKNOWN-source gas >=50 unless sensitivity-specific",
@@ -5955,7 +5174,7 @@ def write_outputs_readme(
         "",
         "## Gas, Timing, And Acid-Base Rules",
         "- Broad gas evidence uses qualifying pCO2 after the ED anchor through discharge.",
-        "- Early timing windows are <=6h and <=24h from the ED anchor.",
+        "- Early timing windows are <6h and <=24h from the ED anchor.",
         "- The IMV timing sensitivity uses strict ordering of the first observed robust IMV timestamp and qualifying_pco2_time; exact ties and incomplete timing are indeterminate.",
         "- The no-prior-observed-IMV sensitivity includes no observed IMV and qualifying gas before IMV, and excludes indeterminate timing.",
         "- Figure 4 uses paired qualifying-gas pH when available and reports denominator/missingness in the source workbook.",
@@ -5965,7 +5184,7 @@ def write_outputs_readme(
         "- First-admission sensitivity.",
         "- Timing-safeguard RFV comparison.",
         "- IMV timing relative to the qualifying gas, including Figure S10 and the aggregate sensitivity workbook.",
-        "- Gas-source, ICD-era, administrative-only exclusion, and stricter PCO2 threshold sensitivity suite.",
+        "- Gas source, exclusion of any qualifying unknown-source gas, administrative-only exclusion, and provisional stricter PCO2 threshold results.",
         "- First-priority RFV sensitivity figures.",
         "",
         "## Manifest",
@@ -5982,6 +5201,11 @@ def write_outputs_readme(
         )
     lines.extend(
         [
+            "",
+            "## Results awaiting Ticket 02",
+            "- The ICU pH pairing used for Figure 4 and related pH results, the legacy IMV measure in Table 1,",
+            "  stricter PCO2 thresholds and class-specific benchmark F1 retain their August definitions and values.",
+            "  Review those results after correction before using them for submission.",
             "",
             "## Known Limitations",
             "- These outputs describe admission-level EHR evidence patterns and do not adjudicate causal attribution.",
@@ -6001,65 +5225,6 @@ def write_outputs_readme(
         formats=["md"],
     )
     return readme_path
-
-
-def classify_compensation(ph: float) -> str | float:
-    """Map minimum 24h pH to the manuscript compensation groups."""
-
-    if pd.isna(ph):
-        return np.nan
-    if ph >= 7.35:
-        return "Compensated"
-    if ph >= 7.30:
-        return "Mild acidemia"
-    if ph >= 7.25:
-        return "Moderate acidemia"
-    return "Severe acidemia"
-
-
-def classify_acuity_group(value: object) -> str | float:
-    """Collapse ESI triage values to high/moderate/low acuity."""
-
-    acuity = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
-    if pd.isna(acuity):
-        return np.nan
-    if acuity in {1, 2}:
-        return "High acuity"
-    if acuity == 3:
-        return "Moderate acuity"
-    return "Low acuity"
-
-
-def derive_etiology_group(df: pd.DataFrame) -> pd.Series:
-    """Apply the manuscript etiology hierarchy used in the former Reyan workflow."""
-
-    opioid = to_binary_flag(maybe_series(df, ["flag_opioid_substance"]))
-    neuro = to_binary_flag(maybe_series(df, ["flag_neuromuscular"]))
-    ohs = to_binary_flag(maybe_series(df, ["flag_osa_ohs"]))
-    copd = to_binary_flag(maybe_series(df, ["flag_copd"]))
-    chf = to_binary_flag(maybe_series(df, ["flag_chf"]))
-    pneumonia = to_binary_flag(maybe_series(df, ["flag_pneumonia"]))
-
-    labels = np.select(
-        [
-            opioid.eq(1),
-            neuro.eq(1),
-            ohs.eq(1),
-            copd.eq(1),
-            chf.eq(1),
-            pneumonia.eq(1),
-        ],
-        [
-            "Opioid",
-            "Neuromuscular",
-            "OHS",
-            "COPD",
-            "CHF",
-            "Infection (Pneumonia)",
-        ],
-        default="Other/Unclassified",
-    )
-    return pd.Series(labels, index=df.index, name="etiology_group")
 
 
 def derive_qualifying_site(df: pd.DataFrame) -> pd.Series:
@@ -6414,84 +5579,6 @@ def classify_timing_group(df: pd.DataFrame) -> pd.Series:
     return pd.Series(labels, index=df.index, name="timing_group")
 
 
-def assign_frozen_ph_band(ph_values: pd.Series) -> pd.Series:
-    """Assign the frozen submission pH bands used for acid-base supplement outputs."""
-
-    ph = pd.to_numeric(ph_values, errors="coerce")
-    labels = np.select(
-        [
-            ph.lt(7.20),
-            ph.ge(7.20) & ph.lt(7.25),
-            ph.ge(7.25) & ph.lt(7.30),
-            ph.ge(7.30) & ph.lt(7.35),
-            ph.ge(7.35) & ph.lt(7.45),
-            ph.ge(7.45),
-        ],
-        FROZEN_PH_BAND_ORDER,
-        default=None,
-    )
-    return pd.Series(
-        pd.Categorical(labels, categories=FROZEN_PH_BAND_ORDER, ordered=True),
-        index=ph_values.index,
-        name="frozen_ph_band",
-    )
-
-
-def assign_frozen_hco3_band(hco3_values: pd.Series) -> pd.Series:
-    """Assign the frozen submission bicarbonate bands used for acid-base outputs."""
-
-    hco3 = pd.to_numeric(hco3_values, errors="coerce")
-    labels = np.select(
-        [
-            hco3.lt(22),
-            hco3.ge(22) & hco3.lt(28),
-            hco3.ge(28) & hco3.lt(34),
-            hco3.ge(34),
-        ],
-        FROZEN_HCO3_BAND_ORDER,
-        default=None,
-    )
-    return pd.Series(
-        pd.Categorical(labels, categories=FROZEN_HCO3_BAND_ORDER, ordered=True),
-        index=hco3_values.index,
-        name="frozen_hco3_band",
-    )
-
-
-def derive_acid_base_state(ph_values: pd.Series, hco3_values: pd.Series) -> pd.Series:
-    """Classify descriptive acid-base state without implying chronicity or causality."""
-
-    ph = pd.to_numeric(ph_values, errors="coerce")
-    hco3 = pd.to_numeric(hco3_values, errors="coerce")
-    missing = ph.isna() | hco3.isna()
-    labels = np.select(
-        [
-            missing,
-            ph.lt(7.35) & hco3.lt(22),
-            ph.lt(7.35) & hco3.ge(22) & hco3.lt(28),
-            ph.lt(7.35) & hco3.ge(28),
-            ph.ge(7.35) & ph.lt(7.45) & hco3.ge(28),
-            ph.ge(7.45) & hco3.ge(28),
-            ph.ge(7.35) & hco3.lt(28),
-        ],
-        [
-            "indeterminate",
-            "acidemic with low HCO3",
-            "acidemic with reference HCO3",
-            "acidemic with elevated HCO3",
-            "non-acidemic with elevated HCO3",
-            "alkalemic with elevated HCO3",
-            "non-acidemic without elevated HCO3",
-        ],
-        default="indeterminate",
-    )
-    return pd.Series(
-        pd.Categorical(labels, categories=ACID_BASE_STATE_ORDER, ordered=True),
-        index=ph_values.index,
-        name="acid_base_state",
-    )
-
-
 def build_acid_base_source_missingness_table(df: pd.DataFrame) -> pd.DataFrame:
     """Create aggregate acid-base availability/source rows without identifiers."""
 
@@ -6531,134 +5618,6 @@ def build_acid_base_source_missingness_table(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
-def build_candidate_definition_membership(df: pd.DataFrame) -> pd.DataFrame:
-    """Build candidate phenotype-enrichment definition flags using current fields only."""
-
-    any_icd = to_binary_flag(maybe_series(df, ["any_hypercap_icd"])).eq(1)
-    any_gas = to_binary_flag(maybe_series(df, ["pco2_threshold_any"])).eq(1)
-    gas_hours = maybe_numeric(df, ["dt_qualifying_hypercapnia_hours", "time_to_gas_hrs"])
-    ph = select_figure4_analysis_ph(df)
-    hco3_available = first_hco3_qc_pass_mask(df)
-    hco3 = maybe_numeric(df, ["first_hco3"])
-    legacy_time_to_imv = maybe_numeric(df, ["time_to_imv_hrs", "dt_first_imv_hours", "dt_first_imv_hours_model"])
-    legacy_time_to_niv = maybe_numeric(df, ["time_to_niv_hrs", "dt_first_niv_hours", "dt_first_niv_hours_model"])
-    gas_time_missing_or_not_applicable = (~any_gas) | gas_hours.isna()
-    legacy_gas_precedes_imv = gas_time_missing_or_not_applicable | legacy_time_to_imv.isna() | gas_hours.lt(legacy_time_to_imv)
-    legacy_gas_precedes_niv = gas_time_missing_or_not_applicable | legacy_time_to_niv.isna() | gas_hours.lt(legacy_time_to_niv)
-    legacy_post_vent_only = any_gas & (
-        (legacy_time_to_imv.notna() & gas_hours.ge(legacy_time_to_imv))
-        | (legacy_time_to_niv.notna() & gas_hours.ge(legacy_time_to_niv))
-    )
-    membership = pd.DataFrame(index=df.index)
-    membership["Broad EHR hypercapnia cohort"] = any_icd | any_gas
-    membership["Any qualifying gas"] = any_gas
-    membership["Gas-only"] = any_gas & (~any_icd)
-    membership["ICD-only"] = any_icd & (~any_gas)
-    membership["Both ICD + gas"] = any_icd & any_gas
-    membership["Early gas <=24h"] = any_gas & gas_hours.le(24)
-    membership["Early gas <=6h"] = any_gas & gas_hours.lt(6)
-    membership["Early acidemic gas <=24h"] = any_gas & gas_hours.le(24) & ph.lt(7.35)
-    membership["Early acidemic gas <=6h"] = any_gas & gas_hours.lt(6) & ph.lt(7.35)
-    membership["Early gas + elevated HCO3"] = any_gas & gas_hours.le(24) & hco3_available & hco3.ge(28)
-    membership["ICD + early gas"] = any_icd & any_gas & gas_hours.le(24)
-    membership["ICD + early acidemic gas"] = any_icd & any_gas & gas_hours.le(24) & ph.lt(7.35)
-    membership["Exclude post-ventilation-only gas"] = (
-        (any_icd | any_gas)
-        & (~legacy_post_vent_only)
-        & legacy_gas_precedes_imv
-        & legacy_gas_precedes_niv
-    )
-    return membership.astype(bool)
-
-
-def summarize_candidate_definition_yield(
-    df: pd.DataFrame,
-    membership: pd.DataFrame,
-) -> pd.DataFrame:
-    """Summarize yield and physiologic/context composition for candidate definitions."""
-
-    broad_n = int(membership.iloc[:, 0].sum()) if not membership.empty else 0
-    ph = select_figure4_analysis_ph(df)
-    hco3 = maybe_numeric(df, ["first_hco3"])
-    hco3_available = first_hco3_qc_pass_mask(df)
-    respiratory = to_binary_flag(maybe_series(df, ["has_group_respiratory"])).eq(1)
-    nervous = to_binary_flag(maybe_series(df, ["has_group_nervous"])).eq(1)
-    injury = to_binary_flag(maybe_series(df, ["has_group_injuries_adverse_effects"])).eq(1)
-    administrative = to_binary_flag(maybe_series(df, ["has_rfv_administrative", "has_group_administrative"])).eq(1)
-    any_icd = to_binary_flag(maybe_series(df, ["any_hypercap_icd"])).eq(1)
-    imv = to_binary_flag(maybe_series(df, ["imv_flag"])).eq(1)
-    niv = to_binary_flag(maybe_series(df, ["niv_flag"])).eq(1)
-    vent_24h = (
-        maybe_numeric(df, ["time_to_imv_hrs", "dt_first_imv_hours", "dt_first_imv_hours_model"]).le(24)
-        | maybe_numeric(df, ["time_to_niv_hrs", "dt_first_niv_hours", "dt_first_niv_hours_model"]).le(24)
-    )
-    mortality = to_binary_flag(maybe_series(df, ["death_in_hosp"])).eq(1)
-    los = maybe_numeric(df, ["hosp_los_days"])
-    pco2 = maybe_numeric(df, ["qualifying_pco2_mmhg"])
-
-    def _pct(mask: pd.Series, subset: pd.Series) -> float:
-        denominator = int(subset.sum())
-        if denominator == 0:
-            return np.nan
-        return round(int((mask & subset).sum()) / denominator * 100, 2)
-
-    rows = []
-    for order, definition_name in enumerate(membership.columns, start=1):
-        subset = membership[definition_name].fillna(False)
-        n_retained = int(subset.sum())
-        rows.append(
-            {
-                "definition_order": order,
-                "candidate_definition": definition_name,
-                "N_retained": n_retained,
-                "percent_of_broad_cohort_retained": round(n_retained / broad_n * 100, 2) if broad_n else np.nan,
-                "percent_respiratory_rfv": _pct(respiratory, subset),
-                "percent_nervous_rfv": _pct(nervous, subset),
-                "percent_injuries_adverse_effects_rfv": _pct(injury, subset),
-                "percent_administrative_rfv": _pct(administrative, subset),
-                "median_qualifying_pco2": round(float(pco2.loc[subset].median()), 1) if pco2.loc[subset].notna().any() else np.nan,
-                "percent_ph_lt_7_35": _pct(ph.lt(7.35), subset),
-                "percent_ph_lt_7_25": _pct(ph.lt(7.25), subset),
-                "percent_ph_ge_7_45": _pct(ph.ge(7.45), subset),
-                "percent_hco3_ge_28": _pct(hco3_available & hco3.ge(28), subset),
-                "percent_hco3_ge_34": _pct(hco3_available & hco3.ge(34), subset),
-                "percent_icd_positive": _pct(any_icd, subset),
-                "percent_niv_or_imv_24h": _pct(vent_24h, subset),
-                "percent_any_imv_or_niv": _pct(imv | niv, subset),
-                "in_hospital_mortality_percent": _pct(mortality, subset),
-                "median_hospital_los_days": round(float(los.loc[subset].median()), 1) if los.loc[subset].notna().any() else np.nan,
-                "interpretation_note": "Candidate enrichment rule only; not causal adjudication.",
-            }
-        )
-    return pd.DataFrame(rows)
-
-
-def summarize_rfv_by_candidate_definition(
-    df: pd.DataFrame,
-    membership: pd.DataFrame,
-    *,
-    grouped: bool = True,
-) -> pd.DataFrame:
-    """Summarize RFV composition for each candidate definition."""
-
-    pieces = []
-    for order, definition_name in enumerate(membership.columns, start=1):
-        subset_df = df.loc[membership[definition_name]].copy()
-        if subset_df.empty:
-            continue
-        subset_df["candidate_definition"] = definition_name
-        summary = summarize_multilabel_prevalence(
-            subset_df,
-            strata="candidate_definition",
-            grouped=grouped,
-        )
-        summary.insert(0, "definition_order", order)
-        pieces.append(summary)
-    if not pieces:
-        return pd.DataFrame()
-    return pd.concat(pieces, ignore_index=True)
-
-
 def build_gas_source_sensitivity_summary(df: pd.DataFrame) -> pd.DataFrame:
     """Compare broad/gas-source sensitivity denominators and grouped RFV composition."""
 
@@ -6693,27 +5652,6 @@ def build_gas_source_sensitivity_summary(df: pd.DataFrame) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(rows)
-
-
-def build_icd_era_sensitivity_summary(df: pd.DataFrame) -> pd.DataFrame:
-    """Summarize ICD-positive yield by admission year and inferred ICD era."""
-
-    admit_time = maybe_datetime(df, ["admittime", "ed_anchor_time", "ed_intime"])
-    admit_year = admit_time.dt.year
-    icd_positive = to_binary_flag(maybe_series(df, ["any_hypercap_icd"])).eq(1)
-    era = pd.Series("missing_admission_year", index=df.index, dtype="string")
-    era = era.mask(admit_year.lt(2015), "pre_ICD10")
-    era = era.mask(admit_year.ge(2015), "ICD10_era")
-    summary = (
-        pd.DataFrame({"admission_year": admit_year, "icd_era": era, "icd_positive": icd_positive.astype(int)})
-        .groupby(["icd_era", "admission_year"], dropna=False)
-        .agg(N_admissions=("icd_positive", "size"), n_icd_positive=("icd_positive", "sum"))
-        .reset_index()
-    )
-    summary["percent_icd_positive"] = (
-        summary["n_icd_positive"] / summary["N_admissions"].replace(0, np.nan) * 100
-    ).round(2)
-    return summary
 
 
 def _administrative_only_rfv_mask(df: pd.DataFrame) -> pd.Series:
@@ -7136,34 +6074,6 @@ def format_table1_excel(path: Path) -> None:
     workbook.save(path)
 
 
-def model_or_table(model: object) -> pd.DataFrame:
-    """Convert a fitted logistic model to a tidy OR table."""
-
-    params = model.params
-    conf = model.conf_int()
-    out = pd.DataFrame(
-        {
-            "OR": np.exp(params),
-            "LCI": np.exp(conf[0]),
-            "UCI": np.exp(conf[1]),
-            "p_value": model.pvalues,
-        }
-    )
-    return out
-
-
-def publication_table(df: pd.DataFrame) -> pd.DataFrame:
-    """Format a tidy OR table for manuscript-export publication use."""
-
-    out = df.copy()
-    out["OR (95% CI)"] = out.apply(
-        lambda row: f"{row['OR']:.2f} ({row['LCI']:.2f}-{row['UCI']:.2f})",
-        axis=1,
-    )
-    out["p_value"] = out["p_value"].map(lambda value: f"{value:.3f}")
-    return out.reset_index(names="Predictor")
-
-
 def render_dataframe_pdf(
     frame: pd.DataFrame,
     output_path: Path,
@@ -7312,13 +6222,6 @@ for category in RFV_GROUP_ORDER:
         )
         .astype("int64")
     )
-analytic_df["has_group_respiratory"] = (
-    rfv_group_indicator_df.get(
-        "Respiratory",
-        pd.Series(0, index=analytic_df.index, dtype="int64"),
-    )
-    .astype("int64")
-)
 
 fallback_inclusion_route = classify_inclusion_type_vectorized(
     analytic_df["any_hypercap_icd"],
@@ -7378,46 +6281,30 @@ analytic_df["AgeGroup"] = np.select(
 analytic_df["time_to_gas_hrs"] = hours_between(analytic_df["qualifying_pco2_time"], analytic_df["ed_anchor_time"])
 analytic_df["time_to_imv_hrs"] = hours_between(analytic_df["first_imv_time"], analytic_df["ed_anchor_time"])
 analytic_df["time_to_niv_hrs"] = hours_between(analytic_df["first_niv_time"], analytic_df["ed_anchor_time"])
-analytic_df["etiology_group"] = derive_etiology_group(analytic_df)
 analytic_df["ph_severity"] = derive_ph_severity(analytic_df)
 analytic_df["timing_group"] = classify_timing_group(analytic_df)
-analytic_df["comp_group"] = maybe_numeric(analytic_df, ["min_ph_0_24h"]).apply(classify_compensation)
-analytic_df["acuity_group"] = maybe_series(analytic_df, ["ed_triage_acuity"]).apply(classify_acuity_group)
-analytic_df["Cohort"] = np.select(
-    [
-        analytic_df["pco2_threshold_any"].eq(1) & analytic_df["any_hypercap_icd"].eq(1),
-        analytic_df["pco2_threshold_any"].eq(1) & analytic_df["any_hypercap_icd"].eq(0),
-        analytic_df["pco2_threshold_any"].eq(0) & analytic_df["any_hypercap_icd"].eq(1),
-    ],
-    [
-        "Recognized (Biochem+/ICD+)",
-        "Unrecognized (Biochem+/ICD-)",
-        "False Positive (Biochem-/ICD+)",
-    ],
-    default="Control (Biochem-/ICD-)",
-)
 
-biochemical_df = analytic_df.loc[analytic_df["pco2_threshold_any"].eq(1)].copy()
-icd_positive_df = analytic_df.loc[analytic_df["any_hypercap_icd"].eq(1)].copy()
-abg_df = analytic_df.loc[analytic_df["abg_hypercap_threshold"].eq(1)].copy()
-vbg_df = analytic_df.loc[analytic_df["vbg_hypercap_threshold"].eq(1)].copy()
+def gas_and_icd_subsets(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    return (
+        frame.loc[frame["pco2_threshold_any"].eq(1)].copy(),
+        frame.loc[frame["any_hypercap_icd"].eq(1)].copy(),
+        frame.loc[frame["abg_hypercap_threshold"].eq(1)].copy(),
+        frame.loc[frame["vbg_hypercap_threshold"].eq(1)].copy(),
+    )
+
+
+biochemical_df, icd_positive_df, abg_df, vbg_df = gas_and_icd_subsets(analytic_df)
 other_gas_df = analytic_df.loc[analytic_df["unknown_hypercap_threshold"].eq(1)].copy()
 both_df = analytic_df.loc[analytic_df["inclusion_route"].eq("Both")].copy()
 icd_only_df = analytic_df.loc[analytic_df["inclusion_route"].eq("ICD_only")].copy()
 gas_only_df = analytic_df.loc[analytic_df["inclusion_route"].eq("Gas_only")].copy()
 first_admission_df = select_first_eligible_admission_per_patient(analytic_df)
-first_admission_biochemical_df = first_admission_df.loc[
-    first_admission_df["pco2_threshold_any"].eq(1)
-].copy()
-first_admission_icd_positive_df = first_admission_df.loc[
-    first_admission_df["any_hypercap_icd"].eq(1)
-].copy()
-first_admission_abg_df = first_admission_df.loc[
-    first_admission_df["abg_hypercap_threshold"].eq(1)
-].copy()
-first_admission_vbg_df = first_admission_df.loc[
-    first_admission_df["vbg_hypercap_threshold"].eq(1)
-].copy()
+(
+    first_admission_biochemical_df,
+    first_admission_icd_positive_df,
+    first_admission_abg_df,
+    first_admission_vbg_df,
+) = gas_and_icd_subsets(first_admission_df)
 
 assert len(analytic_df) == len(input_df)
 assert len(biochemical_df) == int(analytic_df["pco2_threshold_any"].sum())
@@ -7434,56 +6321,6 @@ assert not (
 ).any()
 assert bool(rfv_label_coverage_audit["covered_by_mapping"].all())
 
-RFV_COMORBIDITY_BASE_COHORT = analytic_df
-rfv_comorbidity_grouped, rfv_comorbidity_denominators = summarize_rfv_prevalence_by_comorbidity(
-    RFV_COMORBIDITY_BASE_COHORT,
-    grouped=True,
-)
-rfv_comorbidity_full, rfv_comorbidity_full_denominators = summarize_rfv_prevalence_by_comorbidity(
-    RFV_COMORBIDITY_BASE_COHORT,
-    grouped=False,
-)
-assert rfv_comorbidity_denominators.equals(rfv_comorbidity_full_denominators)
-rfv_comorbidity_absolute_differences = pd.concat(
-    [
-        rfv_comorbidity_grouped[
-            ["representation", "flag_column", "flag_label", "category", "absolute_difference_pp"]
-        ],
-        rfv_comorbidity_full[
-            ["representation", "flag_column", "flag_label", "category", "absolute_difference_pp"]
-        ],
-    ],
-    ignore_index=True,
-)
-rfv_comorbidity_notes = pd.DataFrame(
-    {
-        "note": [
-            "Base cohort is RFV_COMORBIDITY_BASE_COHORT = analytic_df.",
-            "RFV prevalence is admission-level multi-label prevalence across RFV1_name..RFV5_name.",
-            "Rows are not mutually exclusive; percentages need not sum to 100% within a comorbidity stratum.",
-            "absolute_difference_pp is pct_flag_encounters_with_category minus pct_no_flag_encounters_with_category.",
-        ]
-    }
-)
-rfv_comorbidity_workbook_path = write_excel_export(
-    "rfv_prevalence_by_comorbidity",
-    {
-        "grouped_multilabel": rfv_comorbidity_grouped,
-        "full_multilabel": rfv_comorbidity_full,
-        "flag_denominators": rfv_comorbidity_denominators,
-        "absolute_differences": rfv_comorbidity_absolute_differences,
-        "notes": rfv_comorbidity_notes,
-    },
-    builder="summarize_rfv_prevalence_by_comorbidity",
-)
-note_export(rfv_comorbidity_workbook_path)
-rfv_comorbidity_heatmap_fig = plot_comorbidity_rfv_heatmap(rfv_comorbidity_grouped)
-rfv_comorbidity_heatmap_path = save_and_render_figure(
-    rfv_comorbidity_heatmap_fig,
-    "rfv_prevalence_by_comorbidity_heatmap",
-)
-note_export(rfv_comorbidity_heatmap_path)
-
 df = analytic_df
 
 if os.getenv("VERBOSE_RENDER", "").strip() == "1":
@@ -7494,63 +6331,6 @@ if os.getenv("VERBOSE_RENDER", "").strip() == "1":
     print(f"Biochemical subset rows: {len(biochemical_df):,}")
     print(f"ICD-positive rows: {len(icd_positive_df):,}")
     print(f"RFV slots detected: {rfv_name_cols}")
-```
-
-## Descriptive Checks
-
-Compute core cohort summaries with guarded column checks.
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-003
-gender_candidates = [col for col in analytic_df.columns if col.lower().startswith("gender")]
-if not gender_candidates:
-    raise KeyError("No gender-like column found. Expected a column starting with 'gender'.")
-gender_col = gender_candidates[0]
-
-gender_summary = (
-    analytic_df[gender_col]
-    .value_counts(dropna=False)
-    .rename_axis(gender_col)
-    .to_frame("Count")
-)
-gender_summary["Percent"] = (gender_summary["Count"] / len(analytic_df) * 100).round(1)
-
-age_summary = pd.Series(
-    {
-        "Mean": round(float(analytic_df["age"].mean()), 2),
-        "SD": round(float(analytic_df["age"].std()), 2),
-        "Q1": round(float(analytic_df["age"].quantile(0.25)), 2),
-        "Q3": round(float(analytic_df["age"].quantile(0.75)), 2),
-    },
-    name="Age (years)",
-)
-
-prevalence_label_map = {
-    "any_hypercap_icd": "Hypercapnic RF ICD (any)",
-    "abg_hypercap_threshold": "ABG hypercapnia threshold",
-    "vbg_hypercap_threshold": "VBG hypercapnia threshold",
-    "unknown_hypercap_threshold": "PCO2 UNKNOWN threshold",
-    "pco2_threshold_any": "PCO2 threshold any-time",
-    "pco2_threshold_0_24h": "PCO2 threshold within 24h marker",
-}
-cohort_n = int(len(analytic_df))
-hypercap_prevalence = (
-    pd.DataFrame(
-        {
-            "Definition": [prevalence_label_map[col] for col in HYPERCAP_CRITERIA],
-            "Column": HYPERCAP_CRITERIA,
-            "Count": [int(analytic_df[col].sum()) for col in HYPERCAP_CRITERIA],
-            "Denominator_N": [cohort_n for _ in HYPERCAP_CRITERIA],
-            "Percent": [round(float(analytic_df[col].mean() * 100), 1) for col in HYPERCAP_CRITERIA],
-        }
-    )
-    .set_index("Definition")
-    .sort_values("Count", ascending=False)
-)
-
-display(gender_summary)
-display(age_summary.to_frame())
-display(hypercap_prevalence)
 ```
 
 ## ED Vitals Data Quality (canonical-column preference)
@@ -7769,87 +6549,7 @@ else:
 display(cohort_qc_summary)
 ```
 
-## ICD And Inclusion Categories
-
-Use the full analytic cohort for admission-level ascertainment summaries.
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-004
-analytic_df["icd_category"] = classify_icd_category_vectorized(analytic_df)
-analytic_df["inclusion_type"] = classify_inclusion_type_vectorized(
-    analytic_df["any_hypercap_icd"],
-    analytic_df["pco2_threshold_any"],
-)
-# Refresh the display subset so the derived labels added above are available in
-# the ICD-positive summary tables below.
-icd_positive_df = analytic_df.loc[analytic_df["any_hypercap_icd"].eq(1)].copy()
-
-icd_category_summary = (
-    analytic_df["icd_category"]
-    .value_counts(dropna=False)
-    .rename_axis("ICD Category")
-    .to_frame("Count")
-)
-icd_category_summary["Percent"] = (
-    icd_category_summary["Count"] / len(analytic_df) * 100
-).round(1)
-icd_category_summary["Denominator_N"] = int(len(analytic_df))
-
-inclusion_summary = (
-    analytic_df["inclusion_type"]
-    .value_counts(dropna=False)
-    .rename_axis("Inclusion Type")
-    .to_frame("Count")
-)
-inclusion_summary["Percent"] = (
-    inclusion_summary["Count"] / len(analytic_df) * 100
-).round(1)
-inclusion_summary["Denominator_N"] = int(len(analytic_df))
-
-icd_positive_n = int(len(icd_positive_df))
-icd_positive_breakdown = pd.DataFrame(
-    {
-        "Definition": [
-            "ABG threshold positive",
-            "VBG threshold positive",
-            "PCO2 UNKNOWN threshold positive",
-            "Any gas threshold positive",
-        ],
-        "Count": [
-            int(icd_positive_df["abg_hypercap_threshold"].sum()),
-            int(icd_positive_df["vbg_hypercap_threshold"].sum()),
-            int(icd_positive_df["unknown_hypercap_threshold"].sum()),
-            int(icd_positive_df["pco2_threshold_any"].sum()),
-        ],
-    }
-)
-if icd_positive_n > 0:
-    icd_positive_breakdown["Percent"] = (
-        icd_positive_breakdown["Count"] / icd_positive_n * 100
-    ).round(1)
-else:
-    icd_positive_breakdown["Percent"] = 0.0
-icd_positive_breakdown["Denominator_N"] = icd_positive_n
-
-icd_positive_category_summary = (
-    icd_positive_df["icd_category"]
-    .value_counts(dropna=False)
-    .rename_axis("ICD Category (ICD-positive subset)")
-    .to_frame("Count")
-)
-if icd_positive_n > 0:
-    icd_positive_category_summary["Percent"] = (
-        icd_positive_category_summary["Count"] / icd_positive_n * 100
-    ).round(1)
-else:
-    icd_positive_category_summary["Percent"] = 0.0
-icd_positive_category_summary["Denominator_N"] = icd_positive_n
-
-display(icd_category_summary)
-display(inclusion_summary)
-display(icd_positive_category_summary)
-display(icd_positive_breakdown)
-```
+## RFV coverage and uncodable-label checks
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-005
@@ -7881,9 +6581,9 @@ note_export(labels_per_encounter_output_path)
 note_export(rfv_uncodable_output_path)
 ```
 
-## Symptom Composition By Hypercapnia Definition
+## RFV prevalence reference checks
 
-Generate admission-level multi-label prevalence summaries. Each admission contributes once to every RFV category present across `RFV1_name..RFV5_name`, so percentages are not mutually exclusive and may exceed 100 when summed across categories.
+Compute independent multi-label counts for comparison with the first-priority summaries in the final QA checks.
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-006
@@ -7900,129 +6600,7 @@ for definition in HYPERCAP_CRITERIA:
     definition_frames.append(definition_summary)
 
 definition_counts_df = pd.concat(definition_frames, ignore_index=True)
-definition_counts_df = add_wilson_ci(definition_counts_df)
-definition_counts_df["Definition_Label"] = definition_counts_df["Hypercapnia_Definition"].map(
-    prevalence_label_map
-).fillna(definition_counts_df["Hypercapnia_Definition"])
 definition_counts_df["pct_of_encounters"] = definition_counts_df["pct_of_encounters"].round(2)
-definition_counts_df["CI_lower"] = definition_counts_df["CI_lower"].round(2)
-definition_counts_df["CI_upper"] = definition_counts_df["CI_upper"].round(2)
-definition_counts_df = definition_counts_df.sort_values(
-    ["Hypercapnia_Definition", "n_with_category", "category"],
-    ascending=[True, False, True],
-)
-
-definition_pivot_df = (
-    definition_counts_df.pivot_table(
-        index="category",
-        columns="Definition_Label",
-        values="pct_of_encounters",
-        fill_value=0,
-        observed=False,
-    )
-    .round(2)
-)
-
-definition_output_path = write_excel_export(
-    key="symptom_composition_by_hypercap_definition",
-    filename="Symptom_Composition_by_Hypercapnia_Definition.xlsx",
-    builder="summarize_multilabel_prevalence_by_definition",
-    sheets=[
-        {"sheet_name": "Prevalence_Tidy", "df": definition_counts_df, "index": False},
-        {"sheet_name": "ChartReady_Pivot", "df": definition_pivot_df.reset_index(), "index": False},
-    ],
-)
-pivot_output_path = write_excel_export(
-    key="symptom_composition_pivot_chartready",
-    filename="Symptom_Composition_Pivot_ChartReady.xlsx",
-    builder="summarize_multilabel_prevalence_by_definition",
-    sheets=[
-        {"sheet_name": "Sheet1", "df": definition_pivot_df, "index": True},
-    ],
-)
-
-note_export(definition_output_path)
-note_export(pivot_output_path)
-```
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-007
-definition_label_order = [
-    prevalence_label_map.get(definition, definition)
-    for definition in HYPERCAP_CRITERIA
-    if prevalence_label_map.get(definition, definition) in definition_pivot_df.columns
-]
-composition_plot_df = definition_pivot_df.loc[
-    definition_counts_df.groupby("category")["n_with_category"].sum().sort_values(ascending=False).head(10).index
-].T.reindex(definition_label_order)
-definition_category_order = (
-    definition_counts_df.groupby("category")["n_with_category"].sum().sort_values(ascending=False).index.tolist()
-)
-definition_panel_titles = {
-    prevalence_label_map.get(definition, definition): prevalence_label_map.get(definition, definition)
-    for definition in HYPERCAP_CRITERIA
-}
-plot_panelled_lollipop(
-    composition_plot_df,
-    facet_order=definition_label_order,
-    category_order=definition_category_order[:10],
-    title="Chief-complaint prevalence across hypercapnia definitions",
-    x_label="Percent of admissions",
-    panel_titles=definition_panel_titles,
-)
-```
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-008
-top_for_ci = (
-    definition_counts_df.groupby("category")["n_with_category"]
-    .sum()
-    .sort_values(ascending=False)
-    .head(5)
-    .index
-)
-ci_plot_df = definition_counts_df.loc[definition_counts_df["category"].isin(top_for_ci)].copy()
-symptom_order = list(top_for_ci)
-definition_order = definition_label_order
-
-x = np.arange(len(symptom_order))
-width = 0.18
-
-fig, ax = plt.subplots(figsize=(11, 6))
-definition_colors = [ANALYSIS_COLORS["dark"], ANALYSIS_COLORS["mid"], "#7b8794", "#9aa5b1", "#bcccdc", "#d9e2ec"]
-for idx, definition in enumerate(definition_order):
-    subset = (
-        ci_plot_df.loc[ci_plot_df["Definition_Label"].eq(definition)]
-        .set_index("category")
-        .reindex(symptom_order)
-        .fillna(0)
-    )
-    x_pos = x + (idx - (len(definition_order) - 1) / 2) * width
-    y = subset["pct_of_encounters"].to_numpy()
-    lower = subset["CI_lower"].to_numpy()
-    upper = subset["CI_upper"].to_numpy()
-
-    bars = ax.bar(x_pos, y, width=width, label=definition, alpha=0.9, color=definition_colors[idx], edgecolor="white")
-    ax.errorbar(
-        x_pos,
-        y,
-        yerr=[y - lower, upper - y],
-        fmt="none",
-        ecolor="black",
-        elinewidth=1,
-        capsize=2,
-    )
-    for bar in bars:
-        bar.set_hatch(ANALYSIS_HATCHES[idx % len(ANALYSIS_HATCHES)])
-
-ax.set_xticks(x)
-ax.set_xticklabels(symptom_order, rotation=25, ha="right")
-ax.set_ylabel("Percent of admissions")
-ax.set_xlabel("RFV category")
-ax.legend(title="Definition", bbox_to_anchor=(1.05, 1), loc="upper left")
-finish_axis(ax, x_grid=False, y_grid=True)
-plt.tight_layout()
-plt.show()
 ```
 
 ## Symptom Composition By Blood-Gas Hypercapnia Timing
@@ -8061,14 +6639,7 @@ timing_counts_df = summarize_multilabel_prevalence(
     timing_df,
     strata="gas_timing_stratum",
 )
-timing_counts_df = add_wilson_ci(timing_counts_df)
 timing_counts_df["pct_of_encounters"] = timing_counts_df["pct_of_encounters"].round(2)
-timing_counts_df["CI_lower"] = timing_counts_df["CI_lower"].round(2)
-timing_counts_df["CI_upper"] = timing_counts_df["CI_upper"].round(2)
-timing_counts_df = timing_counts_df.sort_values(
-    ["gas_timing_stratum", "n_with_category", "category"],
-    ascending=[True, False, True],
-)
 timing_counts_df["gas_timing_stratum"] = pd.Categorical(
     timing_counts_df["gas_timing_stratum"],
     categories=timing_order,
@@ -8079,316 +6650,9 @@ timing_counts_df = timing_counts_df.sort_values(
     ascending=[True, False, True],
 )
 
-timing_pivot_df = timing_counts_df.pivot_table(
-    index="category",
-    columns="gas_timing_stratum",
-    values="pct_of_encounters",
-    fill_value=0,
-    observed=False,
-).round(2)
-
-timing_output_path = write_excel_export(
-    key="symptom_composition_by_gas_timing",
-    filename="Symptom_Composition_by_Gas_Timing.xlsx",
-    builder="summarize_multilabel_prevalence_by_gas_timing",
-    sheets=[
-        {"sheet_name": "Prevalence_Tidy", "df": timing_counts_df, "index": False},
-        {"sheet_name": "ChartReady_Pivot", "df": timing_pivot_df.reset_index(), "index": False},
-    ],
-)
-note_export(timing_output_path)
-
-timing_plot_df = timing_pivot_df.loc[
-    timing_counts_df.groupby("category")["n_with_category"].sum().sort_values(ascending=False).head(10).index
-].T.reindex(timing_order)
-timing_category_order = (
-    timing_counts_df.groupby("category")["n_with_category"].sum().sort_values(ascending=False).index.tolist()
-)
-timing_prevalence_panel_plot_path = OUTPUT_DIR / "Symptom_Composition_by_Gas_Timing_Stacked.png"
-plot_panelled_lollipop(
-    timing_plot_df,
-    facet_order=timing_order,
-    category_order=timing_category_order[:10],
-    title="Chief-complaint prevalence across blood-gas timing strata",
-    x_label="Percent of admissions",
-    filename=timing_prevalence_panel_plot_path.name,
-    panel_titles={timing: timing for timing in timing_order},
-)
-note_export(timing_prevalence_panel_plot_path)
-
-timing_top_for_ci = (
-    timing_counts_df.groupby("category")["n_with_category"]
-    .sum()
-    .sort_values(ascending=False)
-    .head(5)
-    .index
-)
-timing_ci_plot_df = timing_counts_df.loc[timing_counts_df["category"].isin(timing_top_for_ci)].copy()
-timing_symptom_order = list(timing_top_for_ci)
-
-x = np.arange(len(timing_symptom_order))
-width = 0.22
-
-fig, ax = plt.subplots(figsize=(11, 6))
-timing_colors = [ANALYSIS_COLORS["dark"], ANALYSIS_COLORS["mid"], "#9aa5b1"]
-for idx, timing_label in enumerate(timing_order):
-    subset = (
-        timing_ci_plot_df.loc[timing_ci_plot_df["gas_timing_stratum"].eq(timing_label)]
-        .set_index("category")
-        .reindex(timing_symptom_order)
-    )
-    x_pos = x + (idx - (len(timing_order) - 1) / 2) * width
-    y = subset["pct_of_encounters"].fillna(0).to_numpy()
-    lower = subset["CI_lower"].fillna(0).to_numpy()
-    upper = subset["CI_upper"].fillna(0).to_numpy()
-
-    bars = ax.bar(x_pos, y, width=width, label=timing_label, alpha=0.9, color=timing_colors[idx], edgecolor="white")
-    ax.errorbar(
-        x_pos,
-        y,
-        yerr=[y - lower, upper - y],
-        fmt="none",
-        ecolor="black",
-        elinewidth=1,
-        capsize=2,
-    )
-    for bar in bars:
-        bar.set_hatch(ANALYSIS_HATCHES[idx % len(ANALYSIS_HATCHES)])
-
-ax.set_xticks(x)
-ax.set_xticklabels(timing_symptom_order, rotation=25, ha="right")
-ax.set_ylabel("Percent of admissions")
-ax.set_xlabel("RFV category")
-ax.legend(title="Timing from ED", bbox_to_anchor=(1.05, 1), loc="upper left")
-finish_axis(ax, x_grid=False, y_grid=True)
-timing_ci_plot_path = OUTPUT_DIR / "Top_Symptom_Group_Percentages_by_Gas_Timing_95CI.png"
-plt.tight_layout()
-save_analysis_figure(fig, timing_ci_plot_path.name)
-note_export(timing_ci_plot_path)
 ```
 
-## Symptom Distribution By Ascertainment Overlap
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-009
-overlap_required = [
-    "abg_hypercap_threshold",
-    "vbg_hypercap_threshold",
-    "unknown_hypercap_threshold",
-    "any_hypercap_icd",
-    "pco2_threshold_any",
-    "pco2_threshold_0_24h",
-]
-ensure_required_columns(df, overlap_required)
-
-abg_flag = to_binary_flag(df["abg_hypercap_threshold"])
-vbg_flag = to_binary_flag(df["vbg_hypercap_threshold"])
-other_flag = to_binary_flag(df["unknown_hypercap_threshold"])
-icd_flag = to_binary_flag(df["any_hypercap_icd"])
-gas_flag = to_binary_flag(df["pco2_threshold_any"])
-
-gas_source_labels = classify_gas_source_overlap(abg_flag, vbg_flag, other_flag)
-abg_vbg_labels = np.select(
-    [
-        abg_flag.eq(1) & vbg_flag.eq(1),
-        abg_flag.eq(1) & vbg_flag.eq(0),
-        abg_flag.eq(0) & vbg_flag.eq(1),
-    ],
-    ["ABG+VBG", "ABG-only", "VBG-only"],
-    default="Neither",
-)
-
-icd_gas_labels = np.select(
-    [
-        icd_flag.eq(1) & gas_flag.eq(1),
-        icd_flag.eq(1) & gas_flag.eq(0),
-        icd_flag.eq(0) & gas_flag.eq(1),
-    ],
-    ["ICD+Gas", "ICD-only", "Gas-only"],
-    default="Neither",
-)
-
-overlap_df = df.copy()
-overlap_df["gas_source_overlap"] = gas_source_labels
-overlap_df["abg_vbg_overlap"] = abg_vbg_labels
-overlap_df["icd_gas_overlap"] = icd_gas_labels
-
-gas_positive_df = overlap_df.loc[abg_flag.eq(1) | vbg_flag.eq(1) | other_flag.eq(1)].copy()
-abg_vbg_positive_df = overlap_df.loc[abg_flag.eq(1) | vbg_flag.eq(1)].copy()
-abg_vbg_counts_df = summarize_multilabel_prevalence(
-    abg_vbg_positive_df,
-    strata="abg_vbg_overlap",
-).sort_values(["abg_vbg_overlap", "n_with_category", "category"], ascending=[True, False, True])
-abg_vbg_pivot_df = (
-    abg_vbg_counts_df.pivot_table(
-        index="category",
-        columns="abg_vbg_overlap",
-        values="pct_of_encounters",
-        fill_value=0,
-        observed=False,
-    )
-    .round(2)
-)
-gas_source_counts_df = summarize_multilabel_prevalence(
-    gas_positive_df,
-    strata="gas_source_overlap",
-).sort_values(["gas_source_overlap", "n_with_category", "category"], ascending=[True, False, True])
-gas_source_pivot_df = (
-    gas_source_counts_df.pivot_table(
-        index="category",
-        columns="gas_source_overlap",
-        values="pct_of_encounters",
-        fill_value=0,
-        observed=False,
-    )
-    .round(2)
-)
-icd_gas_counts_df = summarize_multilabel_prevalence(
-    overlap_df,
-    strata="icd_gas_overlap",
-).sort_values(["icd_gas_overlap", "n_with_category", "category"], ascending=[True, False, True])
-icd_gas_pivot_df = (
-    icd_gas_counts_df.pivot_table(
-        index="category",
-        columns="icd_gas_overlap",
-        values="pct_of_encounters",
-        fill_value=0,
-        observed=False,
-    )
-    .round(2)
-)
-
-gas_source_output_path = write_excel_export(
-    key="symptom_composition_by_abg_vbg_overlap",
-    filename="Symptom_Composition_by_ABG_VBG_Overlap.xlsx",
-    builder="summarize_multilabel_prevalence_by_abg_vbg_overlap",
-    sheets=[
-        {"sheet_name": "Prevalence_Tidy", "df": abg_vbg_counts_df, "index": False},
-        {"sheet_name": "ChartReady_Pivot", "df": abg_vbg_pivot_df.reset_index(), "index": False},
-    ],
-)
-gas_source_expanded_output_path = write_excel_export(
-    key="symptom_composition_by_gas_source_overlap",
-    filename="Symptom_Composition_by_Gas_Source_Overlap.xlsx",
-    builder="summarize_multilabel_prevalence_by_gas_source_overlap",
-    sheets=[
-        {"sheet_name": "Prevalence_Tidy", "df": gas_source_counts_df, "index": False},
-        {"sheet_name": "ChartReady_Pivot", "df": gas_source_pivot_df.reset_index(), "index": False},
-    ],
-)
-icd_gas_output_path = write_excel_export(
-    key="symptom_composition_by_icd_gas_overlap",
-    filename="Symptom_Composition_by_ICD_Gas_Overlap.xlsx",
-    builder="summarize_multilabel_prevalence_by_icd_gas_overlap",
-    sheets=[
-        {"sheet_name": "Prevalence_Tidy", "df": icd_gas_counts_df, "index": False},
-        {"sheet_name": "ChartReady_Pivot", "df": icd_gas_pivot_df.reset_index(), "index": False},
-    ],
-)
-
-note_export(gas_source_output_path)
-note_export(gas_source_expanded_output_path)
-note_export(icd_gas_output_path)
-```
-
-## ICD Diagnostic Performance (ICD as predictor)
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-009b
-performance_targets = [
-    ("pco2_threshold_any", "Gas any-time"),
-    ("pco2_threshold_0_24h", "Gas within 24h marker"),
-    ("abg_hypercap_threshold", "ABG threshold"),
-    ("vbg_hypercap_threshold", "VBG threshold"),
-    ("unknown_hypercap_threshold", "PCO2 UNKNOWN threshold"),
-]
-
-icd_positive = to_binary_flag(df["any_hypercap_icd"])
-performance_rows = []
-for target_col, target_label in performance_targets:
-    target_positive = to_binary_flag(df[target_col])
-    tp = int(((icd_positive == 1) & (target_positive == 1)).sum())
-    fp = int(((icd_positive == 1) & (target_positive == 0)).sum())
-    fn = int(((icd_positive == 0) & (target_positive == 1)).sum())
-    tn = int(((icd_positive == 0) & (target_positive == 0)).sum())
-
-    sens_denom = tp + fn
-    ppv_denom = tp + fp
-    sensitivity = float(tp / sens_denom) if sens_denom else np.nan
-    ppv = float(tp / ppv_denom) if ppv_denom else np.nan
-    sens_ci = (
-        proportion_confint(tp, sens_denom, alpha=0.05, method="wilson")
-        if sens_denom
-        else (np.nan, np.nan)
-    )
-    ppv_ci = (
-        proportion_confint(tp, ppv_denom, alpha=0.05, method="wilson")
-        if ppv_denom
-        else (np.nan, np.nan)
-    )
-    performance_rows.append(
-        {
-            "Target": target_label,
-            "Target_Column": target_col,
-            "TP": tp,
-            "FP": fp,
-            "FN": fn,
-            "TN": tn,
-            "Sensitivity": sensitivity,
-            "Sensitivity_CI_Lower": sens_ci[0],
-            "Sensitivity_CI_Upper": sens_ci[1],
-            "PPV": ppv,
-            "PPV_CI_Lower": ppv_ci[0],
-            "PPV_CI_Upper": ppv_ci[1],
-        }
-    )
-
-icd_performance_df = pd.DataFrame(performance_rows)
-icd_performance_df[[
-    "Sensitivity",
-    "Sensitivity_CI_Lower",
-    "Sensitivity_CI_Upper",
-    "PPV",
-    "PPV_CI_Lower",
-    "PPV_CI_Upper",
-]] = icd_performance_df[[
-    "Sensitivity",
-    "Sensitivity_CI_Lower",
-    "Sensitivity_CI_Upper",
-    "PPV",
-    "PPV_CI_Lower",
-    "PPV_CI_Upper",
-]].clip(lower=0.0, upper=1.0)
-
-icd_subset_output_path = write_excel_export(
-    key="icd_positive_subset_breakdown",
-    filename="ICD_Positive_Subset_Breakdown.xlsx",
-    builder="build_icd_positive_subset_tables",
-    sheets=[
-        {"sheet_name": "Gas_criteria", "df": icd_positive_breakdown, "index": False},
-        {
-            "sheet_name": "ICD_categories",
-            "df": icd_positive_category_summary.reset_index(),
-            "index": False,
-        },
-    ],
-)
-icd_performance_output_path = write_excel_export(
-    key="icd_vs_gas_performance",
-    filename="ICD_vs_Gas_Performance.xlsx",
-    builder="build_icd_performance_df",
-    sheets=[
-        {"sheet_name": "Sheet1", "df": icd_performance_df, "index": False},
-    ],
-)
-
-display(icd_positive_breakdown)
-display(icd_performance_df)
-note_export(icd_subset_output_path)
-note_export(icd_performance_output_path)
-```
-
-## Ascertainment overlap UpSet
+## Ascertainment overlap counts for the numeric audit
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-009c
@@ -8400,20 +6664,6 @@ ascertainment_flags = pd.DataFrame(
         "UNKNOWN": to_binary_flag(df["unknown_hypercap_threshold"]).astype(bool),
     }
 )
-
-upset_series = from_indicators(ascertainment_flags.columns.tolist(), ascertainment_flags)
-plt.figure(figsize=ANALYSIS_FIGURE_STYLE["double_column"])
-upset_plot = UpSet(
-    upset_series,
-    subset_size="count",
-    show_counts=True,
-    sort_by="cardinality",
-    intersection_plot_elements=12,
-)
-upset_plot.plot()
-
-upset_output_path = OUTPUT_DIR / "Ascertainment_Overlap_UpSet.png"
-save_analysis_figure(plt.gcf(), upset_output_path.name)
 
 intersection_counts = (
     ascertainment_flags.groupby(["ICD", "ABG", "VBG", "UNKNOWN"], dropna=False)
@@ -8431,86 +6681,16 @@ intersection_output_path = write_excel_export(
     ],
 )
 
-note_export(upset_output_path)
 note_export(intersection_output_path)
 ```
 
-## RFV category overlap UpSet (whole cohort)
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-009c2
-if rfv_semantic_membership_long.empty:
-    raise ValueError("No non-missing RFV categories found for whole-cohort UpSet plot.")
-
-rfv_flags = (
-    rfv_semantic_membership_long.assign(flag=True)
-    .pivot_table(
-        index="encounter_id",
-        columns="category",
-        values="flag",
-        aggfunc="max",
-        fill_value=False,
-        observed=False,
-    )
-    .astype(bool)
-)
-rfv_flags = rfv_flags.reindex(analytic_df["encounter_id"], fill_value=False)
-rfv_category_order = rfv_flags.sum(axis=0).sort_values(ascending=False).index.tolist()
-rfv_intersection_counts = (
-    rfv_flags.groupby(rfv_category_order, dropna=False)
-    .size()
-    .reset_index(name="Count")
-    .sort_values("Count", ascending=False)
-    .reset_index(drop=True)
-)
-rfv_intersection_counts["RFV_Category_Combination"] = rfv_intersection_counts.apply(
-    lambda row: " + ".join([category for category in rfv_category_order if bool(row[category])]) or "None",
-    axis=1,
-)
-rfv_plot_counts = rfv_intersection_counts.head(12).copy()
-rfv_plot_counts["wrapped_label"] = rfv_plot_counts["RFV_Category_Combination"].str.replace(" + ", "\n+ ", regex=False)
-
-fig, ax = plt.subplots(figsize=ANALYSIS_FIGURE_STYLE["double_column"])
-y_positions = np.arange(len(rfv_plot_counts))
-ax.barh(y_positions, rfv_plot_counts["Count"], color=ANALYSIS_COLORS["mid"], edgecolor="white", height=0.7)
-for count, y_value in zip(rfv_plot_counts["Count"], y_positions, strict=False):
-    ax.text(int(count) + 15, y_value, format_figure_n(count), va="center", ha="left", fontsize=ANALYSIS_FIGURE_STYLE["annotation_size"])
-ax.set_yticks(y_positions)
-ax.set_yticklabels(rfv_plot_counts["wrapped_label"])
-ax.invert_yaxis()
-ax.set_xlabel("Intersection size")
-ax.set_ylabel("RFV category combination")
-finish_axis(ax, x_grid=True, y_grid=False)
-
-rfv_upset_output_path = OUTPUT_DIR / "RFV_Category_Overlap_UpSet.png"
-save_analysis_figure(fig, rfv_upset_output_path.name)
-
-rfv_intersection_output_path = write_excel_export(
-    key="rfv_category_overlap_intersections",
-    filename="RFV_Category_Overlap_Intersections.xlsx",
-    builder="build_rfv_category_overlap_intersections",
-    sheets=[
-        {"sheet_name": "Sheet1", "df": rfv_intersection_counts, "index": False},
-    ],
-)
-
-note_export(rfv_upset_output_path)
-note_export(rfv_intersection_output_path)
-```
-
-## CONSORT enrollment flow diagram (cohort construction counts)
+## Cohort flow count used by Figure 1
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-009c3
 #| echo: false
-# Render a CONSORT-style enrollment flow focused on cohort requirements.
-# This logic is embedded directly in this notebook (no external script dependency).
-import subprocess
-import textwrap
-from IPython.display import Image, display
-
 if "enrollment_route" not in analytic_df.columns:
-    raise KeyError("Missing required column for CONSORT flow: enrollment_route")
+    raise KeyError("Missing required column for ascertainment flow: enrollment_route")
 
 flow_lookup = {
     str(key): int(value)
@@ -8523,320 +6703,17 @@ if not flow_lookup and qa_summary_payload.get("cohort_flow_counts"):
         if row.get("step") is not None
     }
 
-total_ed_encounters = int(
-    flow_lookup.get(
-        "Total ED encounters (edstays)",
-        qa_summary_payload.get("ed_spine_rows", len(analytic_df)),
-    )
-)
-ed_encounters_with_hadm = int(
-    flow_lookup.get(
-        "ED encounters with hadm_id",
-        qa_summary_payload.get("ed_spine_rows", len(analytic_df)),
-    )
-)
-hypercap_evidence_rows = int(
-    flow_lookup.get(
-        "Cohort admissions (union ICD ∪ thresholds)",
-        qa_summary_payload.get("enrolled_any_n", len(analytic_df)),
-    )
-)
 chief_complaint_present_rows = int(
     flow_lookup.get(
         "Cohort with ED chief complaint present",
         qa_summary_payload.get("ed_cc_rows", len(analytic_df)),
     )
 )
-final_study_rows = int(len(analytic_df))
-
-consort_counts = {
-    "total_ed_encounters": total_ed_encounters,
-    "ed_encounters_with_hadm": ed_encounters_with_hadm,
-    "excluded_no_hadm": max(total_ed_encounters - ed_encounters_with_hadm, 0),
-    "hypercap_evidence_rows": hypercap_evidence_rows,
-    "excluded_no_hypercap_evidence": max(
-        ed_encounters_with_hadm - hypercap_evidence_rows,
-        0,
-    ),
-    "chief_complaint_present_rows": chief_complaint_present_rows,
-    "excluded_missing_or_pseudomissing_cc": max(
-        hypercap_evidence_rows - chief_complaint_present_rows,
-        0,
-    ),
-    "final_study_rows": final_study_rows,
-}
-consort_counts["excluded_after_cc_to_export"] = max(
-    chief_complaint_present_rows - final_study_rows,
-    0,
-)
-
-consort_artifact_dir = CONSORT_ARTIFACT_DIR
-consort_artifact_dir.mkdir(parents=True, exist_ok=True)
-consort_png_path = consort_artifact_dir / "CONSORT_Enrollment_Flow.png"
-consort_counts_path = consort_artifact_dir / "CONSORT_Enrollment_Flow_Counts.csv"
-
-r_code = textwrap.dedent(
-    f"""
-    required_pkgs <- c("consort")
-    missing_pkgs <- required_pkgs[!vapply(required_pkgs, requireNamespace, logical(1), quietly = TRUE)]
-    if (length(missing_pkgs) > 0) {{
-      stop(
-        paste0(
-          "Missing required R packages: ",
-          paste(missing_pkgs, collapse = ", "),
-          ". Install with install.packages(c(",
-          paste(shQuote(missing_pkgs), collapse = ", "),
-          ")) and rerun analysis."
-        )
-      )
-    }}
-
-    library(consort)
-    fmt_n <- function(x) format(as.integer(x), big.mark = ",", scientific = FALSE, trim = TRUE)
-
-    counts <- data.frame(
-      metric = c(
-        "total_ed_encounters",
-        "ed_encounters_with_hadm",
-        "excluded_no_hadm",
-        "hypercap_evidence_rows",
-        "excluded_no_hypercap_evidence",
-        "chief_complaint_present_rows",
-        "excluded_missing_or_pseudomissing_cc",
-        "final_study_rows",
-        "excluded_after_cc_to_export"
-      ),
-      count = c(
-        {consort_counts["total_ed_encounters"]},
-        {consort_counts["ed_encounters_with_hadm"]},
-        {consort_counts["excluded_no_hadm"]},
-        {consort_counts["hypercap_evidence_rows"]},
-        {consort_counts["excluded_no_hypercap_evidence"]},
-        {consort_counts["chief_complaint_present_rows"]},
-        {consort_counts["excluded_missing_or_pseudomissing_cc"]},
-        {consort_counts["final_study_rows"]},
-        {consort_counts["excluded_after_cc_to_export"]}
-      )
-    )
-
-    utils::write.csv(counts, "{consort_counts_path.as_posix()}", row.names = FALSE)
-
-    entry_txt <- sprintf("MIMIC-IV ED encounters (all edstays)\\n(n=%s)", fmt_n({consort_counts["total_ed_encounters"]}))
-    hadm_txt <- sprintf(
-      "ED encounters linked to hospital admission (hadm_id present)\\n(n=%s)",
-      fmt_n({consort_counts["ed_encounters_with_hadm"]})
-    )
-    ex_hadm_txt <- sprintf(
-      "Excluded (n=%s): no linked hadm_id",
-      fmt_n({consort_counts["excluded_no_hadm"]})
-    )
-    hypercap_txt <- sprintf(
-      "Meets hypercapnia evidence (ICD OR definitive blood-gas PCO2)\\n(n=%s)",
-      fmt_n({consort_counts["hypercap_evidence_rows"]})
-    )
-    ex_hypercap_txt <- sprintf(
-      "Excluded (n=%s): no qualifying ICD or blood-gas hypercapnia evidence",
-      fmt_n({consort_counts["excluded_no_hypercap_evidence"]})
-    )
-    cc_txt <- sprintf(
-      "ED chief complaint present (non-missing, non-pseudomissing)\\n(n=%s)",
-      fmt_n({consort_counts["chief_complaint_present_rows"]})
-    )
-    ex_cc_txt <- sprintf(
-      "Excluded (n=%s): missing/pseudo-missing ED chief complaint",
-      fmt_n({consort_counts["excluded_missing_or_pseudomissing_cc"]})
-    )
-    final_txt <- sprintf(
-      "Final study cohort exported (MIMICIV all with CC_with_NLP.xlsx)\\n(n=%s)",
-      fmt_n({consort_counts["final_study_rows"]})
-    )
-
-    options(txt_gp = grid::gpar(cex = 0.85))
-    consort_graph <- add_box(txt = entry_txt) |>
-      add_box(txt = hadm_txt) |>
-      add_side_box(txt = ex_hadm_txt) |>
-      add_box(txt = hypercap_txt) |>
-      add_side_box(txt = ex_hypercap_txt) |>
-      add_box(txt = cc_txt) |>
-      add_side_box(txt = ex_cc_txt) |>
-      add_box(txt = final_txt) |>
-      add_label_box(txt = c(
-        "1" = "Base MIMIC-IV ED population",
-        "3" = "Hypercapnia evidence requirement",
-        "5" = "Chief-complaint requirement and final cohort"
-      ))
-
-    grDevices::png("{consort_png_path.as_posix()}", width = 34, height = 22, units = "cm", res = 300, type = "cairo")
-    plot(consort_graph)
-    invisible(grDevices::dev.off())
-    """
-).strip()
-
-consort_render = subprocess.run(
-    ["Rscript", "-e", r_code],
-    capture_output=True,
-    text=True,
-)
-if consort_render.returncode != 0:
-    raise RuntimeError(
-        "CONSORT diagram rendering failed via Rscript.\n"
-        f"STDOUT:\n{consort_render.stdout}\n\nSTDERR:\n{consort_render.stderr}"
-    )
-
-note_export(consort_png_path)
-note_export(consort_counts_path)
-consort_image = plt.imread(consort_png_path)
-fig, ax = plt.subplots(figsize=(11.5, 7.5))
-ax.imshow(consort_image)
-ax.axis("off")
-fig.tight_layout()
-plt.show()
-plt.close(fig)
-
-# R may emit a default graphics side artifact (Rplots.pdf) in the working
-# directory during scripted plotting. It is not part of pipeline outputs.
-rplots_seen: set[Path] = set()
-for rplots_path in (WORK_DIR / "Rplots.pdf", OUTPUT_DIR / "Rplots.pdf"):
-    resolved_path = rplots_path.expanduser().resolve()
-    if resolved_path in rplots_seen:
-        continue
-    rplots_seen.add(resolved_path)
-    if resolved_path.exists():
-        quiet_unlink(resolved_path, verbose=VERBOSE_RENDER)
-```
-
-## PDF-ready long tables
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-009d
-#| output: asis
-#| echo: false
-print(
-    render_latex_longtable(
-        hypercap_prevalence.reset_index(),
-        caption=f"Hypercapnia prevalence summary (denominator = full cohort N={cohort_n:,}).",
-        label="tbl-prevalence-summary",
-        index=False,
-    )
-)
-print(
-    render_latex_longtable(
-        icd_category_summary.reset_index(),
-        caption=f"ICD category composition (denominator = full cohort N={len(analytic_df):,}).",
-        label="tbl-icd-category",
-        index=False,
-    )
-)
-print(
-    render_latex_longtable(
-        inclusion_summary.reset_index(),
-        caption=f"Inclusion source composition (denominator = full cohort N={len(analytic_df):,}).",
-        label="tbl-inclusion-type",
-        index=False,
-    )
-)
-print(
-    render_latex_longtable(
-        icd_positive_breakdown,
-        caption=f"Among ICD-positive encounters, which gas criteria are also met (denominator = ICD-positive N={icd_positive_n:,}).",
-        label="tbl-icd-positive-breakdown",
-        index=False,
-    )
-)
-print(
-    render_latex_longtable(
-        icd_positive_category_summary.reset_index(),
-        caption=f"Among ICD-positive encounters, ICD category distribution (denominator = ICD-positive N={icd_positive_n:,}).",
-        label="tbl-icd-positive-categories",
-        index=False,
-    )
-)
-print(
-    render_latex_longtable(
-        icd_performance_df,
-        caption="ICD diagnostic performance vs gas-confirmed hypercapnia definitions (Wilson 95% CI).",
-        label="tbl-icd-performance",
-        landscape=True,
-        index=False,
-    )
-)
-```
-
-## Association Model
-
-Logistic regression of respiratory symptom flag on hypercapnia definitions.
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-010
-model_df = df.copy()
-model_df["is_respiratory"] = model_df["has_group_respiratory"].fillna(0).astype(int)
-
-predictor_df = model_df[HYPERCAP_CRITERIA].copy()
-non_constant_predictors = [
-    column for column in HYPERCAP_CRITERIA if predictor_df[column].nunique(dropna=True) > 1
-]
-outcome = model_df["is_respiratory"]
-model_status = "ok"
-model_message = ""
-
-if not non_constant_predictors:
-    model_status = "skipped"
-    model_message = "Association model skipped: all hypercapnia predictors are constant in this run."
-    print(model_message)
-    or_table = pd.DataFrame(index=HYPERCAP_CRITERIA, columns=["OR", "CI_lo", "CI_hi", "p"])
-else:
-    design_matrix = sm.add_constant(
-        predictor_df[non_constant_predictors], has_constant="add"
-    )
-    try:
-        logit_result = sm.Logit(outcome, design_matrix, missing="drop").fit(disp=False)
-        fitted_table = pd.DataFrame(
-            {
-                "OR": np.exp(logit_result.params),
-                "CI_lo": np.exp(logit_result.conf_int()[0]),
-                "CI_hi": np.exp(logit_result.conf_int()[1]),
-                "p": logit_result.pvalues,
-            }
-        )
-        or_table = (
-            fitted_table.reindex(HYPERCAP_CRITERIA)
-            .astype(float, copy=False)
-            .round(3)
-        )
-    except Exception as exc:
-        model_status = "skipped"
-        model_message = (
-            "Association model skipped due to singular/ill-conditioned design matrix: "
-            f"{exc}"
-        )
-        print(model_message)
-        or_table = pd.DataFrame(index=HYPERCAP_CRITERIA, columns=["OR", "CI_lo", "CI_hi", "p"])
-
-display(or_table.loc[HYPERCAP_CRITERIA])
-```
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-011
-or_plot_df = or_table.loc[HYPERCAP_CRITERIA].copy()
-or_plot_df = or_plot_df.apply(pd.to_numeric, errors="coerce")
-
-if or_plot_df["OR"].notna().any():
-    fig, ax = plt.subplots(figsize=ANALYSIS_FIGURE_STYLE["single_column"])
-    plot_forest_axis(
-        ax,
-        or_plot_df,
-        title="Adjusted odds ratios for respiratory presentation",
-        x_label="Odds ratio for respiratory symptom",
-    )
-    fig.tight_layout()
-    save_analysis_figure(fig)
-else:
-    print("Adjusted OR plot skipped because association model was not estimable in this run.")
 ```
 
 ## Manuscript-facing outputs
 
-Write the canonical manuscript assets directly into `Results/YYYY-MM-DD/` and keep the richer secondary workbooks on descriptive filenames in the same flat results directory.
+Write numbered exhibits and their source workbooks to `Results/YYYY-MM-DD/`.
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-011a
@@ -8885,18 +6762,6 @@ bicarbonate_stratum_order = [
     "Mildly elevated bicarbonate (HCO3 28–31)",
     "Markedly elevated bicarbonate (HCO3 ≥32)",
 ]
-candidate_compensation_matrix_group_order = [
-    "Acidemic, HCO3 <28",
-    "Acidemic, HCO3 ≥28",
-    "Normal/alkalemic, HCO3 <28",
-    "Normal/alkalemic, HCO3 ≥28",
-]
-candidate_compensation_matrix_criteria = {
-    "Acidemic, HCO3 <28": "pH <7.35 and HCO3 <28",
-    "Acidemic, HCO3 ≥28": "pH <7.35 and HCO3 ≥28",
-    "Normal/alkalemic, HCO3 <28": "pH ≥7.35 and HCO3 <28",
-    "Normal/alkalemic, HCO3 ≥28": "pH ≥7.35 and HCO3 ≥28",
-}
 timing_panel_titles = {
     "Early acidemia": "Early acidemia",
     "Late acidemia": "Late acidemia",
@@ -9212,9 +7077,8 @@ sensitivity_route_plot_path = render_manuscript_prevalence_panels(
     facet_order=route_group_order,
     category_order=grouped_category_order,
     group_sizes=route_group_sizes,
-    key="sensitivity_route_plot",
-    alias_keys=["figure_s2_png"],
-    title=FIGURE_SPECS["sensitivity_route_plot"]["title"],
+    key="figure_s2_png",
+    title=FIGURE_SPECS["figure_s2_png"]["title"],
     facet_label_map=route_panel_titles,
     x_max=prevalence_lollipop_xmax(route_sensitivity, cap=100.0),
     y_label="First-priority presenting-concern category",
@@ -9222,20 +7086,23 @@ sensitivity_route_plot_path = render_manuscript_prevalence_panels(
 )
 note_export(sensitivity_route_plot_path)
 
-age_sensitivity_counts = (
-    analytic_df.groupby(["AgeGroup", "rfv_primary_group_sensitivity"]).size().unstack(fill_value=0)
-    .reindex(age_group_order)
-    .reindex(columns=grouped_category_order, fill_value=0)
-)
-age_sensitivity = age_sensitivity_counts.div(age_sensitivity_counts.sum(axis=1).replace(0, np.nan), axis=0).fillna(0) * 100
+def first_priority_profile(frame, stratum, stratum_order, category_order):
+    counts = (
+        frame.groupby([stratum, "rfv_primary_group_sensitivity"]).size().unstack(fill_value=0)
+        .reindex(stratum_order)
+        .reindex(columns=category_order, fill_value=0)
+    )
+    return counts.div(counts.sum(axis=1).replace(0, np.nan), axis=0).fillna(0) * 100
+
+
+age_sensitivity = first_priority_profile(analytic_df, "AgeGroup", age_group_order, grouped_category_order)
 sensitivity_age_plot_path = render_manuscript_prevalence_panels(
     age_sensitivity,
     facet_order=age_group_order,
     category_order=grouped_category_order,
     group_sizes=age_group_sizes,
-    key="sensitivity_age_plot",
-    alias_keys=["figure_s3_png"],
-    title=FIGURE_SPECS["sensitivity_age_plot"]["title"],
+    key="figure_s3_png",
+    title=FIGURE_SPECS["figure_s3_png"]["title"],
     facet_label_map=age_panel_titles,
     x_max=prevalence_lollipop_xmax(age_sensitivity, cap=100.0),
     y_label="First-priority presenting-concern category",
@@ -9276,22 +7143,6 @@ for race in sorted(analytic_df["nih_race"].dropna().unique().tolist()):
         table1_row(f"Race: {race}", "nih_race", TABLE1_SUMMARY_COUNT_PCT, race)
     )
 
-table1_insurance_rows = [
-    table1_row(f"Insurance: {insurance}", "insurance", TABLE1_SUMMARY_COUNT_PCT, insurance)
-    for insurance in sorted(analytic_df["insurance"].dropna().unique().tolist())
-]
-table1_marital_rows = [
-    table1_row(f"Marital status: {marital.title()}", "marital_status", TABLE1_SUMMARY_COUNT_PCT, marital)
-    for marital in sorted(analytic_df["marital_status"].dropna().unique().tolist())
-]
-table1_triage_vital_rows = [
-    table1_row("ED triage temperature, F", "ed_triage_temp", TABLE1_SUMMARY_MEDIAN_IQR),
-    table1_row("ED triage heart rate", "ed_triage_hr", TABLE1_SUMMARY_MEDIAN_IQR),
-    table1_row("ED triage respiratory rate", "ed_triage_rr", TABLE1_SUMMARY_MEDIAN_IQR),
-    table1_row("ED triage oxygen saturation", "ed_triage_o2sat", TABLE1_SUMMARY_MEDIAN_IQR),
-    table1_row("ED triage systolic blood pressure", "ed_triage_sbp", TABLE1_SUMMARY_MEDIAN_IQR),
-    table1_row("ED triage diastolic blood pressure", "ed_triage_dbp", TABLE1_SUMMARY_MEDIAN_IQR),
-]
 table1_triage_acuity_rows = [
     table1_row(f"ED triage acuity: {int(acuity)}", "ed_triage_acuity", TABLE1_SUMMARY_COUNT_PCT, acuity)
     for acuity in sorted(pd.to_numeric(analytic_df["ed_triage_acuity"], errors="coerce").dropna().unique().tolist())
@@ -9308,14 +7159,6 @@ table1_ascertainment_rows = [
     table1_row("Blood-gas criteria met", "pco2_threshold_any", TABLE1_SUMMARY_COUNT_PCT),
     table1_row("ABG criteria met", "abg_hypercap_threshold", TABLE1_SUMMARY_COUNT_PCT),
     table1_row("VBG criteria met", "vbg_hypercap_threshold", TABLE1_SUMMARY_COUNT_PCT),
-]
-table1_icd_code_rows = [
-    table1_row("ICD-10 J96.02 (acute hypercapnic respiratory failure)", "ICD10_J9602", TABLE1_SUMMARY_COUNT_PCT),
-    table1_row("ICD-10 J96.12 (chronic hypercapnic respiratory failure)", "ICD10_J9612", TABLE1_SUMMARY_COUNT_PCT),
-    table1_row("ICD-10 J96.22 (acute on chronic hypercapnic respiratory failure)", "ICD10_J9622", TABLE1_SUMMARY_COUNT_PCT),
-    table1_row("ICD-10 J96.92 (unspecified hypercapnic respiratory failure)", "ICD10_J9692", TABLE1_SUMMARY_COUNT_PCT),
-    table1_row("ICD-10 E66.2 (obesity hypoventilation syndrome)", "ICD10_E662", TABLE1_SUMMARY_COUNT_PCT),
-    table1_row("ICD-9 278.03 (obesity hypoventilation syndrome)", "ICD9_27803", TABLE1_SUMMARY_COUNT_PCT),
 ]
 table1_comorbidity_rows = [
     table1_row("Chronic obstructive pulmonary disease", "flag_copd", TABLE1_SUMMARY_COUNT_PCT),
@@ -9360,33 +7203,6 @@ table_1_pdf_path = write_pdf_table_export(
 note_export(table_1_xlsx_path)
 note_export(table_1_pdf_path)
 
-table1_full_rows = (
-    table1_demographic_rows
-    + table1_insurance_rows
-    + table1_marital_rows
-    + table1_triage_vital_rows
-    + table1_triage_acuity_rows
-    + table1_ascertainment_rows
-    + table1_icd_code_rows
-    + table1_comorbidity_rows
-    + table1_outcome_rows
-)
-expanded_table_1 = build_table1_frame(
-    table1_full_rows,
-    table1_group_frames,
-    table_name="Baseline_Characteristics_Expanded",
-)
-expanded_table_1_path = write_excel_export(
-    "baseline_characteristics_expanded",
-    {"Baseline_Characteristics": expanded_table_1, "Notes": table1_notes},
-)
-format_table1_excel(expanded_table_1_path)
-note_export(expanded_table_1_path)
-
-cc_counts = (
-    analytic_df["ed_triage_cc"].dropna().value_counts().head(20).rename_axis("Chief complaint").reset_index(name="Count")
-)
-cc_counts["Percent"] = cc_counts["Count"] / len(analytic_df) * 100
 rfv_counts = (
     summarize_multilabel_prevalence_with_clustered_ci(
         analytic_df.assign(analytic_cohort="Analytic cohort"),
@@ -9429,14 +7245,13 @@ rfv_primary_counts = (
     analytic_df[RFV_PRIMARY_COL_SENSITIVITY].value_counts().rename_axis("RFV category").reset_index(name="Count")
 )
 rfv_primary_counts["Percent"] = rfv_primary_counts["Count"] / len(analytic_df) * 100
-table2_labels_per_encounter = summarize_labels_per_encounter(analytic_df)
 table2_notes = pd.DataFrame(
     {
         "note": [
             "Primary RFV prevalence is multi-label: each admission contributes once to every assigned RFV category across RFV1_name..RFV5_name.",
             "Categories are not mutually exclusive; percentages represent the percent of admissions with at least one mapped label and may sum to more than 100%.",
             "The Table_2 sheet reports patient-cluster bootstrap 95% confidence intervals for admission-level RFV category prevalence.",
-            "Source diagnostics and first-priority RFV sensitivity outputs are exported in separate private workbooks.",
+            "Prevalence_Uncertainty.xlsx contains the source estimates. Sensitivity_Primary_Label_Table_2.xlsx contains the first-priority counts.",
         ]
     }
 )
@@ -9456,25 +7271,6 @@ table_2_pdf_path = write_pdf_table_export(
     scale_x=1.0,
     scale_y=1.12,
 )
-table_2_source_workbook_path = write_excel_export(
-    "table_2_source_workbook",
-    {
-        "RFV_Prevalence_Source": rfv_counts,
-        "Top_Raw_Triage_Entries": cc_counts,
-        "Labels_per_Admission": table2_labels_per_encounter,
-        "RFV_Uncodable_Diagnostics": rfv_uncodable_diagnostics,
-        "RFV_Label_Coverage": rfv_label_coverage_audit,
-        "Notes": pd.DataFrame(
-            {
-                "note": [
-                    "Private source workbook for Table 2 diagnostics; not a submission-facing table.",
-                    "RFV prevalence is multi-label and admission-level.",
-                    "Top raw triage entries are retained here for internal review only.",
-                ]
-            }
-        ),
-    },
-)
 sensitivity_table_2_path = write_excel_export(
     "sensitivity_table_2",
     {
@@ -9491,20 +7287,17 @@ sensitivity_table_2_path = write_excel_export(
 )
 note_export(table_2_xlsx_path)
 note_export(table_2_pdf_path)
-note_export(table_2_source_workbook_path)
 note_export(sensitivity_table_2_path)
 ```
 
-## Manuscript figures and retained secondary figures
-
-Generate the canonical manuscript figures and keep the remaining manuscript-adjacent figures on descriptive retained filenames.
+## Manuscript figures and source data
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-011b
 total_ccs = len(analytic_df)
 missing_ccs = int(analytic_df["cc_text_for_nlp"].isna().sum()) if "cc_text_for_nlp" in analytic_df.columns else 0
 processed_ccs = total_ccs - missing_ccs
-chief_complaint_present_n = int(globals().get("chief_complaint_present_rows", len(analytic_df)))
+chief_complaint_present_n = chief_complaint_present_rows
 unique_cats = int(rfv_membership_long["category"].nunique())
 
 figure1_gas_flag = to_binary_flag(analytic_df["pco2_threshold_any"]).eq(1)
@@ -9733,21 +7526,6 @@ fig.subplots_adjust(left=0.035, right=0.99, top=0.965, bottom=0.055)
 figure_1_pdf_path = save_and_render_figure(fig, "figure_1_pdf")
 note_export(figure_1_pdf_path)
 
-fig, ax = plt.subplots(figsize=get_figure_size("ascertainment_flow_diagram", height=8.4))
-draw_ascertainment_flow_panel(
-    ax,
-    chief_complaint_present_n=chief_complaint_present_n,
-    analytic_n=len(analytic_df),
-    abg_n=figure1_source_counts["ABG criteria met"],
-    vbg_n=figure1_source_counts["VBG criteria met"],
-    icd_positive_n=figure1_source_counts["ICD-positive"],
-    gas_only_n=figure1_route_counts["Gas-only"],
-    both_n=figure1_route_counts["Both ICD and blood-gas criteria"],
-    icd_only_n=figure1_route_counts["ICD-only"],
-)
-fig.tight_layout()
-ascertainment_flow_diagram_path = save_and_render_figure(fig, "ascertainment_flow_diagram")
-note_export(ascertainment_flow_diagram_path)
 
 time_to_gas_source_df = biochemical_df.copy()
 time_to_gas_source_df["time_to_gas_hrs"] = maybe_numeric(time_to_gas_source_df, ["time_to_gas_hrs"])
@@ -9817,7 +7595,7 @@ if time_summary.empty:
     raise AssertionError("Figure S7 has no valid time-to-gas observations after the 0-24h plotting restriction.")
 time_order = time_summary["category"].tolist()
 
-fig, ax = plt.subplots(figsize=get_figure_size("time_to_gas_plot", height=5.8))
+fig, ax = plt.subplots(figsize=get_figure_size("figure_s7_png", height=5.8))
 y_positions = np.arange(len(time_summary))
 ax.axvline(6.0, color=ANALYSIS_COLORS["grid"], linestyle="--", linewidth=0.9, zorder=0)
 for y_pos, row in zip(y_positions, time_summary.itertuples(index=False), strict=False):
@@ -9847,7 +7625,7 @@ ax.set_ylabel("Grouped presenting-concern category")
 ax.set_xlim(0, max(6.5, float(time_summary["q3"].max()) + 4.6))
 finish_axis(ax, x_grid=True, y_grid=False)
 fig.tight_layout()
-time_to_gas_plot_path = save_and_render_figure(fig, "time_to_gas_plot", alias_keys=["figure_s7_png"])
+time_to_gas_plot_path = save_and_render_figure(fig, "figure_s7_png")
 time_to_gas_workbook = time_summary.rename(columns={"category": "grouped_presenting_concern_category"}).copy()
 time_to_gas_workbook["median_q1_q3_hours_label"] = time_to_gas_workbook.apply(
     lambda row: f"{row['median']:.1f} [{row['q1']:.1f}-{row['q3']:.1f}] h",
@@ -9900,12 +7678,11 @@ time_to_gas_missingness = pd.DataFrame(
     ]
 )
 time_to_gas_workbook_path = write_excel_export(
-    "time_to_gas_workbook",
+    "figure_s7_xlsx",
     {
         "Time_To_Gas": time_to_gas_workbook,
         "Timing_Missingness": time_to_gas_missingness,
     },
-    alias_keys=["figure_s7_xlsx"],
 )
 note_export(time_to_gas_plot_path)
 note_export(time_to_gas_workbook_path)
@@ -10013,13 +7790,12 @@ recognition_pco2_bin_n = pd.DataFrame(
     }
 )
 recognition_by_pco2_workbook_path = write_excel_export(
-    "recognition_by_pco2_workbook",
+    "figure_s8_xlsx",
     {
         "Recognition_Tidy": recognition_plot,
         "ChartReady_Matrix": recognition_percent_matrix.reset_index().rename(columns={"category": "grouped_presenting_concern_category"}),
         "PCO2_Bin_N": recognition_pco2_bin_n,
     },
-    alias_keys=["figure_s8_xlsx"],
 )
 recognition_by_pco2_plot_path = render_recognition_by_pco2_heatmap(
     recognition_percent_matrix,
@@ -10027,8 +7803,7 @@ recognition_by_pco2_plot_path = render_recognition_by_pco2_heatmap(
     denominator_matrix=recognition_denominator_matrix,
     pco2_order=recognition_pco2_bin_order,
     pco2_group_sizes=recognition_pco2_group_sizes,
-    key="recognition_by_pco2_plot",
-    alias_keys=["figure_s8_png"],
+    key="figure_s8_png",
     height=5.4,
 )
 note_export(recognition_by_pco2_plot_path)
@@ -10079,18 +7854,17 @@ if figure_s6_intersection_total != int(len(analytic_df)):
         f"expected analytic cohort N={len(analytic_df)}."
     )
 ascertainment_overlap_workbook_path = write_excel_export(
-    "ascertainment_overlap_workbook",
+    "figure_s6_xlsx",
     {
         "Intersection_Counts": ascertainment_overlap_intersections,
         "Set_Sizes": ascertainment_overlap_set_sizes,
         "Indeterminate_Source_Audit": ascertainment_overlap_indeterminate_audit,
     },
-    alias_keys=["figure_s6_xlsx"],
 )
 
 overlap_display = ascertainment_overlap_intersections.copy()
 overlap_matrix = overlap_display[list(SOURCE_OVERLAP_MATRIX_COLUMNS.values())].astype(bool)
-fig = plt.figure(figsize=get_figure_size("ascertainment_overlap_plot", height=7.8))
+fig = plt.figure(figsize=get_figure_size("figure_s6_png", height=7.8))
 grid = fig.add_gridspec(
     2,
     2,
@@ -10186,7 +7960,7 @@ set_ax.tick_params(axis="y", length=0)
 set_ax.tick_params(axis="x", labelbottom=False, length=0)
 finish_axis(set_ax, x_grid=False, y_grid=False)
 fig.subplots_adjust(left=0.085, right=0.985, top=0.97, bottom=0.22)
-ascertainment_overlap_plot_path = save_and_render_figure(fig, "ascertainment_overlap_plot", alias_keys=["figure_s6_png"])
+ascertainment_overlap_plot_path = save_and_render_figure(fig, "figure_s6_png")
 note_export(ascertainment_overlap_plot_path)
 note_export(ascertainment_overlap_workbook_path)
 
@@ -10210,13 +7984,12 @@ acidemia_timing_summary = (
     .reindex(columns=grouped_category_order, fill_value=0)
 )
 acidemia_timing_workbook_path = write_excel_export(
-    "timing_acidemia_workbook",
+    "figure_s1_xlsx",
     {
         "Prevalence_Tidy": acidemia_timing_prevalence,
         "ChartReady_Pivot": acidemia_timing_summary.reset_index(),
         "Denominator_Audit": acidemia_timing_denominator_audit,
     },
-    alias_keys=["figure_s1_xlsx"],
 )
 note_export(acidemia_timing_workbook_path)
 acidemia_timing_group_sizes = (
@@ -10226,20 +7999,16 @@ acidemia_timing_group_sizes = (
     .to_dict()
 )
 
-acidemia_acidemia_timing_sensitivity_counts = (
-    acidemia_timing_df.groupby(["timing_group", "rfv_primary_group_sensitivity"]).size().unstack(fill_value=0)
-    .reindex(ACIDEMIA_TIMING_ORDER)
-    .reindex(columns=grouped_category_order, fill_value=0)
+acidemia_timing_sensitivity = first_priority_profile(
+    acidemia_timing_df, "timing_group", ACIDEMIA_TIMING_ORDER, grouped_category_order
 )
-acidemia_timing_sensitivity = acidemia_acidemia_timing_sensitivity_counts.div(acidemia_acidemia_timing_sensitivity_counts.sum(axis=1).replace(0, np.nan), axis=0).fillna(0) * 100
 timing_acidemia_sensitivity_plot_path = render_manuscript_prevalence_panels(
     acidemia_timing_sensitivity,
     facet_order=ACIDEMIA_TIMING_ORDER,
     category_order=grouped_category_order,
     group_sizes=acidemia_timing_group_sizes,
-    key="timing_acidemia_sensitivity_plot",
-    alias_keys=["figure_s5_png"],
-    title=FIGURE_SPECS["timing_acidemia_sensitivity_plot"]["title"],
+    key="figure_s5_png",
+    title=FIGURE_SPECS["figure_s5_png"]["title"],
     facet_label_map=timing_panel_titles,
     x_max=prevalence_lollipop_xmax(acidemia_timing_sensitivity, cap=100.0),
     y_label="First-priority presenting-concern category",
@@ -10257,17 +8026,6 @@ ph_prevalence = summarize_multilabel_prevalence_with_clustered_ci(
 )
 for column in ("pct_of_encounters", "ci_lower", "ci_upper"):
     ph_prevalence[column] = ph_prevalence[column].round(2)
-ph_counts = (
-    ph_prevalence.pivot_table(
-        index="ph_severity",
-        columns="category",
-        values="n_with_category",
-        fill_value=0,
-        observed=False,
-    )
-    .reindex(ph_severity_order)
-    .reindex(columns=grouped_category_order, fill_value=0)
-)
 ph_percentages = (
     ph_prevalence.pivot_table(
         index="ph_severity",
@@ -10315,34 +8073,6 @@ figure_4_xlsx_path = write_excel_export(
 note_export(figure_4_xlsx_path)
 
 acidemia_rows = pd.DataFrame(index=ph_severity_order)
-acidemia_rows["Total N"] = (
-    ph_prevalence.drop_duplicates(subset=["ph_severity"])[["ph_severity", "N_group"]]
-    .set_index("ph_severity")
-    .reindex(ph_severity_order)["N_group"]
-    .fillna(0)
-    .astype(int)
-)
-for category in ph_counts.columns:
-    acidemia_rows[f"{category} (n)"] = ph_counts[category]
-    acidemia_rows[f"{category} (%)"] = ph_percentages[category].round(1)
-acidemia_columns = pd.concat(
-    [
-        ph_counts.T.reindex(columns=ph_severity_order, fill_value=0),
-        ph_percentages.T.reindex(columns=ph_severity_order, fill_value=0).rename(columns=lambda value: f"{value} (%)"),
-    ],
-    axis=1,
-)
-acidemia_severity_workbook_path = write_excel_export(
-    "acidemia_severity_workbook",
-    {
-        "pH_Bands_as_Rows": acidemia_rows.rename_axis("ph_severity").reset_index(),
-        "Categories_as_Rows": acidemia_columns.rename_axis("RFV_Grouped").reset_index(),
-        "Denominator_Audit": acidemia_severity_denominator_audit,
-        "pH_Source_Audit": acidemia_ph_source_audit,
-    },
-)
-note_export(acidemia_severity_workbook_path)
-
 
 def _overall_rfv_prevalence(frame: pd.DataFrame, *, grouped: bool) -> pd.DataFrame:
     return summarize_multilabel_prevalence(
@@ -10958,7 +8688,7 @@ display(imv_timing_no_prior_sensitivity_export)
 
 ```
 
-## Manuscript figures and retained secondary figures (continued)
+## Prevalence figures and sensitivity tables
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-011b-continuation
@@ -11064,8 +8794,8 @@ timing_prevalence_plot_path = render_manuscript_prevalence_panels(
     facet_order=ACIDEMIA_TIMING_ORDER,
     category_order=grouped_category_order,
     group_sizes=acidemia_timing_group_sizes,
-    key="timing_acidemia_plot",
-    alias_keys=["figure_s1_png"],
+    key="figure_s1_png",
+    double_column=False,  # Preserve the producing plot’s original single-column width.
     title=FIGURE_SPECS["figure_s1_png"]["title"],
     facet_label_map=timing_panel_titles,
     x_max=shared_prevalence_xmax,
@@ -11082,7 +8812,6 @@ figure_4_png_path = render_ph_severity_profile_panels(
     key="figure_4_png",
     ci_lower_df=ph_ci_lower,
     ci_upper_df=ph_ci_upper,
-    alias_keys=["acidemia_severity_plot"],
     highlight_categories={"Respiratory", "Injuries & adverse effects"},
     y_max=55.0,
     height=7.2,
@@ -11236,243 +8965,7 @@ figure_s9_png_path = render_bicarbonate_profile_panels(
 )
 note_export(figure_s9_png_path)
 
-candidate_compensation_base_df = biochemical_df.copy()
-candidate_compensation_base_df["candidate_matrix_ph"] = select_analysis_ph(candidate_compensation_base_df)
-candidate_compensation_base_df["candidate_matrix_hco3"] = maybe_numeric(
-    candidate_compensation_base_df,
-    ["first_hco3"],
-)
-candidate_compensation_ph_available = candidate_compensation_base_df["candidate_matrix_ph"].notna()
-candidate_compensation_hco3_available = first_hco3_qc_pass_mask(candidate_compensation_base_df)
-candidate_compensation_both_available = candidate_compensation_ph_available & candidate_compensation_hco3_available
-candidate_compensation_missing_ph_only = (~candidate_compensation_ph_available) & candidate_compensation_hco3_available
-candidate_compensation_missing_hco3_only = candidate_compensation_ph_available & (~candidate_compensation_hco3_available)
-candidate_compensation_missing_both = (~candidate_compensation_ph_available) & (~candidate_compensation_hco3_available)
-candidate_compensation_base_n = len(candidate_compensation_base_df)
-candidate_compensation_both_available_n = int(candidate_compensation_both_available.sum())
-candidate_compensation_missingness_summary = pd.DataFrame(
-    [
-        {
-            "metric": "blood_gas_ascertained_admissions",
-            "n_admissions": candidate_compensation_base_n,
-        },
-        {
-            "metric": "pH_available",
-            "n_admissions": int(candidate_compensation_ph_available.sum()),
-        },
-        {
-            "metric": "pH_missing",
-            "n_admissions": int((~candidate_compensation_ph_available).sum()),
-        },
-        {
-            "metric": "HCO3_available_qc_passing",
-            "n_admissions": int(candidate_compensation_hco3_available.sum()),
-        },
-        {
-            "metric": "HCO3_missing_or_qc_failing",
-            "n_admissions": int((~candidate_compensation_hco3_available).sum()),
-        },
-        {
-            "metric": "pH_and_HCO3_available",
-            "n_admissions": candidate_compensation_both_available_n,
-        },
-        {
-            "metric": "missing_pH_only",
-            "n_admissions": int(candidate_compensation_missing_ph_only.sum()),
-        },
-        {
-            "metric": "missing_HCO3_only",
-            "n_admissions": int(candidate_compensation_missing_hco3_only.sum()),
-        },
-        {
-            "metric": "missing_both_pH_and_HCO3",
-            "n_admissions": int(candidate_compensation_missing_both.sum()),
-        },
-    ]
-)
-candidate_compensation_missingness_summary["blood_gas_subset_denominator"] = candidate_compensation_base_n
-candidate_compensation_missingness_summary["percent_of_blood_gas_subset"] = np.where(
-    candidate_compensation_base_n > 0,
-    candidate_compensation_missingness_summary["n_admissions"] / candidate_compensation_base_n * 100,
-    0.0,
-).round(1)
-if (
-    candidate_compensation_both_available_n
-    + int(candidate_compensation_missing_ph_only.sum())
-    + int(candidate_compensation_missing_hco3_only.sum())
-    + int(candidate_compensation_missing_both.sum())
-    != candidate_compensation_base_n
-):
-    raise AssertionError("Candidate compensation matrix missingness categories do not reconcile.")
-
-candidate_compensation_df = candidate_compensation_base_df.loc[candidate_compensation_both_available].copy()
-if candidate_compensation_df.empty:
-    raise AssertionError("Candidate compensation matrix subset is empty after requiring pH and QC-passing first_hco3.")
-
-candidate_compensation_group_labels = np.select(
-    [
-        candidate_compensation_df["candidate_matrix_ph"].lt(7.35)
-        & candidate_compensation_df["candidate_matrix_hco3"].lt(28),
-        candidate_compensation_df["candidate_matrix_ph"].lt(7.35)
-        & candidate_compensation_df["candidate_matrix_hco3"].ge(28),
-        candidate_compensation_df["candidate_matrix_ph"].ge(7.35)
-        & candidate_compensation_df["candidate_matrix_hco3"].lt(28),
-        candidate_compensation_df["candidate_matrix_ph"].ge(7.35)
-        & candidate_compensation_df["candidate_matrix_hco3"].ge(28),
-    ],
-    candidate_compensation_matrix_group_order,
-    default=None,
-)
-candidate_compensation_df["candidate_compensation_group"] = pd.Categorical(
-    candidate_compensation_group_labels,
-    categories=candidate_compensation_matrix_group_order,
-    ordered=True,
-)
-if candidate_compensation_df["candidate_compensation_group"].isna().any():
-    raise AssertionError("Candidate compensation matrix group assignment produced missing categories.")
-candidate_compensation_group_sizes = (
-    candidate_compensation_df["candidate_compensation_group"]
-    .value_counts(sort=False)
-    .reindex(candidate_compensation_matrix_group_order, fill_value=0)
-    .astype(int)
-    .to_dict()
-)
-if sum(candidate_compensation_group_sizes.values()) != candidate_compensation_both_available_n:
-    raise AssertionError("Candidate compensation matrix group denominators do not sum to the both-available subset.")
-candidate_compensation_group_denominators = pd.DataFrame(
-    {
-        "candidate_compensation_group": candidate_compensation_matrix_group_order,
-        "pH_criterion": ["pH <7.35", "pH <7.35", "pH ≥7.35", "pH ≥7.35"],
-        "HCO3_criterion": ["HCO3 <28", "HCO3 ≥28", "HCO3 <28", "HCO3 ≥28"],
-        "combined_criteria": [
-            candidate_compensation_matrix_criteria[group_name]
-            for group_name in candidate_compensation_matrix_group_order
-        ],
-        "denominator": [
-            candidate_compensation_group_sizes[group_name]
-            for group_name in candidate_compensation_matrix_group_order
-        ],
-    }
-)
-
-candidate_compensation_df["first_hco3_source_display"] = (
-    maybe_series(candidate_compensation_df, ["first_hco3_source"]).astype("string").fillna("missing")
-)
-candidate_compensation_hco3_source_summary = (
-    candidate_compensation_df.groupby(["candidate_compensation_group", "first_hco3_source_display"], observed=False)
-    .size()
-    .reset_index(name="n_admissions")
-)
-candidate_compensation_hco3_source_summary["denominator"] = (
-    candidate_compensation_hco3_source_summary["candidate_compensation_group"]
-    .astype("string")
-    .map(candidate_compensation_group_sizes)
-    .fillna(0)
-    .astype(int)
-)
-candidate_compensation_hco3_source_summary["source_percent_of_group"] = np.where(
-    candidate_compensation_hco3_source_summary["denominator"].gt(0),
-    candidate_compensation_hco3_source_summary["n_admissions"]
-    / candidate_compensation_hco3_source_summary["denominator"]
-    * 100,
-    0.0,
-).round(1)
-candidate_compensation_hco3_source_summary = candidate_compensation_hco3_source_summary.rename(
-    columns={"first_hco3_source_display": "first_hco3_source"}
-)
-candidate_compensation_hco3_source_summary = candidate_compensation_hco3_source_summary.loc[
-    candidate_compensation_hco3_source_summary["n_admissions"].gt(0)
-].reset_index(drop=True)
-
-candidate_compensation_prevalence_raw = summarize_multilabel_prevalence(
-    candidate_compensation_df,
-    strata="candidate_compensation_group",
-    grouped=True,
-)
-candidate_compensation_prevalence_index = pd.MultiIndex.from_product(
-    [candidate_compensation_matrix_group_order, grouped_category_order],
-    names=["candidate_compensation_group", "category"],
-)
-candidate_compensation_prevalence_complete = (
-    candidate_compensation_prevalence_raw.set_index(["candidate_compensation_group", "category"])
-    .reindex(candidate_compensation_prevalence_index)
-    .reset_index()
-)
-candidate_compensation_prevalence_complete["denominator"] = (
-    candidate_compensation_prevalence_complete["candidate_compensation_group"]
-    .astype("string")
-    .map(candidate_compensation_group_sizes)
-    .fillna(0)
-    .astype(int)
-)
-candidate_compensation_prevalence_complete["n_with_category"] = (
-    candidate_compensation_prevalence_complete["n_with_category"].fillna(0).astype(int)
-)
-candidate_compensation_prevalence_complete["pct_of_encounters"] = (
-    candidate_compensation_prevalence_complete["pct_of_encounters"].fillna(0).round(2)
-)
-candidate_compensation_prevalence_export = candidate_compensation_prevalence_complete.rename(
-    columns={
-        "n_with_category": "numerator",
-        "pct_of_encounters": "percent_of_admissions",
-    }
-).drop(columns=["N_group"], errors="ignore")
-candidate_compensation_matrix = (
-    candidate_compensation_prevalence_export.pivot_table(
-        index="category",
-        columns="candidate_compensation_group",
-        values="percent_of_admissions",
-        fill_value=0,
-        observed=False,
-    )
-    .reindex(index=grouped_category_order, columns=candidate_compensation_matrix_group_order, fill_value=0)
-    .rename_axis("grouped_category")
-)
-candidate_compensation_matrix_check = (
-    candidate_compensation_prevalence_export.pivot_table(
-        index="category",
-        columns="candidate_compensation_group",
-        values="percent_of_admissions",
-        fill_value=0,
-        observed=False,
-    )
-    .reindex(index=candidate_compensation_matrix.index, columns=candidate_compensation_matrix.columns, fill_value=0)
-)
-if not np.allclose(
-    candidate_compensation_matrix.to_numpy(dtype=float),
-    candidate_compensation_matrix_check.to_numpy(dtype=float),
-):
-    raise AssertionError("Candidate compensation matrix plot values drifted from Prevalence_Tidy.")
-
-candidate_compensation_matrix_workbook_path = write_excel_export(
-    "candidate_compensation_matrix_workbook",
-    {
-        "Prevalence_Tidy": candidate_compensation_prevalence_export,
-        "ChartReady_Matrix": candidate_compensation_matrix.reset_index(),
-        "Group_Denominators": candidate_compensation_group_denominators,
-        "Missingness_Summary": candidate_compensation_missingness_summary,
-        "HCO3_Source_Summary": candidate_compensation_hco3_source_summary,
-    },
-)
-note_export(candidate_compensation_matrix_workbook_path)
-
-candidate_compensation_matrix_plot_path = render_compensation_matrix_heatmap(
-    candidate_compensation_matrix,
-    group_order=candidate_compensation_matrix_group_order,
-    group_sizes=candidate_compensation_group_sizes,
-    key="candidate_compensation_matrix_plot",
-    height=4.8,
-)
-note_export(candidate_compensation_matrix_plot_path)
-
-acid_base_audit_df = biochemical_df.copy()
-acid_base_audit_df["frozen_ph_band"] = assign_frozen_ph_band(select_figure4_analysis_ph(acid_base_audit_df))
-acid_base_audit_df["frozen_hco3_band"] = assign_frozen_hco3_band(maybe_numeric(acid_base_audit_df, ["first_hco3"]))
-acid_base_audit_df["acid_base_state"] = derive_acid_base_state(
-    select_figure4_analysis_ph(acid_base_audit_df),
-    maybe_numeric(acid_base_audit_df, ["first_hco3"]),
-)
-acid_base_source_missingness = build_acid_base_source_missingness_table(acid_base_audit_df)
+acid_base_source_missingness = build_acid_base_source_missingness_table(biochemical_df)
 frozen_band_rules = pd.DataFrame(
     [
         {"variable": "pH", "band_order": order, "band_label": label}
@@ -11483,126 +8976,22 @@ frozen_band_rules = pd.DataFrame(
         for order, label in enumerate(FROZEN_HCO3_BAND_ORDER, start=1)
     ]
 )
-acid_base_state_counts = (
-    acid_base_audit_df["acid_base_state"]
-    .value_counts(sort=False, dropna=False)
-    .reindex(ACID_BASE_STATE_ORDER, fill_value=0)
-    .rename_axis("acid_base_state")
-    .reset_index(name="n_admissions")
-)
-acid_base_state_counts["denominator"] = len(acid_base_audit_df)
-acid_base_state_counts["percent_of_blood_gas_subset"] = (
-    acid_base_state_counts["n_admissions"] / max(len(acid_base_audit_df), 1) * 100
-).round(2)
-ph_hco3_bivariate_counts = (
-    acid_base_audit_df.dropna(subset=["frozen_ph_band", "frozen_hco3_band"])
-    .groupby(["frozen_ph_band", "frozen_hco3_band"], observed=False)
-    .size()
-    .reset_index(name="n_admissions")
-)
-ph_hco3_bivariate_counts["analyzable_denominator"] = int(
-    acid_base_audit_df[["frozen_ph_band", "frozen_hco3_band"]].notna().all(axis=1).sum()
-)
-ph_hco3_bivariate_counts["percent_of_analyzable"] = (
-    ph_hco3_bivariate_counts["n_admissions"]
-    / ph_hco3_bivariate_counts["analyzable_denominator"].replace(0, np.nan)
-    * 100
-).fillna(0).round(2)
-acid_base_rfv_frame = pd.DataFrame(
-    {
-        "encounter_id": resolve_encounter_id(acid_base_audit_df),
-        "frozen_ph_band": acid_base_audit_df["frozen_ph_band"],
-        "frozen_hco3_band": acid_base_audit_df["frozen_hco3_band"],
-        "acid_base_state": acid_base_audit_df["acid_base_state"],
-    },
-    index=acid_base_audit_df.index,
-)
-acid_base_rfv_long = rfv_group_membership_long.merge(
-    acid_base_rfv_frame,
-    on="encounter_id",
-    how="inner",
-    validate="many_to_one",
-)
-ph_hco3_by_rfv = (
-    acid_base_rfv_long.dropna(subset=["frozen_ph_band", "frozen_hco3_band"])
-    .groupby(["category", "frozen_ph_band", "frozen_hco3_band"], observed=False)
-    .size()
-    .reset_index(name="n_admissions")
-)
-ph_hco3_category_denominators = (
-    acid_base_rfv_long.dropna(subset=["frozen_ph_band", "frozen_hco3_band"])
-    .groupby("category", observed=False)["encounter_id"]
-    .nunique()
-    .rename("category_denominator")
-    .reset_index()
-)
-ph_hco3_by_rfv = ph_hco3_by_rfv.merge(
-    ph_hco3_category_denominators,
-    on="category",
-    how="left",
-    validate="many_to_one",
-)
-ph_hco3_by_rfv["percent_within_category"] = (
-    ph_hco3_by_rfv["n_admissions"]
-    / ph_hco3_by_rfv["category_denominator"].replace(0, np.nan)
-    * 100
-).fillna(0).round(2)
 acid_base_source_missingness_path = write_excel_export(
     "acid_base_source_missingness",
     {
         "Source_Missingness": acid_base_source_missingness,
         "Frozen_Band_Rules": frozen_band_rules,
-        "Acid_Base_State_Counts": acid_base_state_counts,
-        "PH_by_HCO3_Counts": ph_hco3_bivariate_counts,
-        "PH_by_HCO3_by_Grouped_RFV": ph_hco3_by_rfv,
         "Notes": pd.DataFrame(
             {
                 "note": [
                     "All rows are aggregate-only and exclude subject_id, hadm_id, ed_stay_id, and raw chief complaint text.",
                     "HCO3 uses first_hco3 with QC flag/source provenance; same-specimen HCO3 requires a cohort-stage rerun before manuscript claims.",
-                    "Acid-base states are descriptive physiology groupings, not chief-concern categories or causal adjudication.",
                 ]
             }
         ),
     },
 )
 note_export(acid_base_source_missingness_path)
-
-candidate_definition_membership = build_candidate_definition_membership(analytic_df)
-candidate_definition_yield = summarize_candidate_definition_yield(
-    analytic_df,
-    candidate_definition_membership,
-)
-candidate_definition_rfv_grouped = summarize_rfv_by_candidate_definition(
-    analytic_df,
-    candidate_definition_membership,
-    grouped=True,
-)
-candidate_definition_rfv_canonical = summarize_rfv_by_candidate_definition(
-    analytic_df,
-    candidate_definition_membership,
-    grouped=False,
-)
-candidate_definition_notes = pd.DataFrame(
-    {
-        "note": [
-            "Candidate definitions are phenotype-enrichment rules for future design, not validated causal-adjudication rules.",
-            "The post-ventilation-only exclusion is a legacy broad regex-derived exploratory screen and does not define the robust IMV timing subgroup.",
-            "RFV summaries use the current package taxonomy only; no new chief-concern categories or composites are introduced.",
-            "Primary cohort remains broad EHR ascertainment and admission-level.",
-        ]
-    }
-)
-candidate_definition_summary_path = write_excel_export(
-    "candidate_definition_summary",
-    {
-        "Candidate_Definitions": candidate_definition_yield,
-        "RFV_Composition_Grouped": candidate_definition_rfv_grouped,
-        "RFV_Composition_Canonical": candidate_definition_rfv_canonical,
-        "Notes": candidate_definition_notes,
-    },
-)
-note_export(candidate_definition_summary_path)
 
 sensitivity_suite_path = write_excel_export(
     "sensitivity_suite",
@@ -11621,7 +9010,7 @@ sensitivity_suite_path = write_excel_export(
                     "Sensitivity analyses are descriptive and do not redefine the primary cohort.",
                     "Denominator_Audit is the source of truth for sensitivity cohort denominators.",
                     "PCO2_Thresholds is restricted to blood-gas-positive admissions; Analytic_Cohort_Thresholds retains ICD-positive admissions while varying gas thresholds.",
-                    "Stricter PCO2 threshold rows use source-specific exported PCO2 evidence; all-gas maximum-threshold sensitivity would require a cohort-export expansion.",
+                    "PCO2_Thresholds and Analytic_Cohort_Thresholds reproduce the historical estimates. Both remain provisional pending Ticket 02 and are excluded from the submission supplement.",
                     "ICD-era sensitivity is intentionally not included in this submission-facing suite.",
                     "No p-values, regression models, or new prediction models are added.",
                     "Administrative-only exclusion uses the current canonical Administrative RFV label when present.",
@@ -11632,20 +9021,14 @@ sensitivity_suite_path = write_excel_export(
 )
 note_export(sensitivity_suite_path)
 
-ph_sensitivity_counts = (
-    ph_df.groupby(["ph_severity", "rfv_primary_group_sensitivity"]).size().unstack(fill_value=0)
-    .reindex(ph_severity_order)
-    .reindex(columns=grouped_category_order, fill_value=0)
-)
-ph_sensitivity = ph_sensitivity_counts.div(ph_sensitivity_counts.sum(axis=1).replace(0, np.nan), axis=0).fillna(0) * 100
+ph_sensitivity = first_priority_profile(ph_df, "ph_severity", ph_severity_order, grouped_category_order)
 acidemia_severity_sensitivity_plot_path = render_manuscript_prevalence_panels(
     ph_sensitivity,
     facet_order=ph_severity_order,
     category_order=grouped_category_order,
     group_sizes=ph_group_sizes,
-    key="acidemia_severity_sensitivity_plot",
-    alias_keys=["figure_s4_png"],
-    title=FIGURE_SPECS["acidemia_severity_sensitivity_plot"]["title"],
+    key="figure_s4_png",
+    title=FIGURE_SPECS["figure_s4_png"]["title"],
     facet_label_map=ph_panel_titles,
     x_max=prevalence_lollipop_xmax(ph_sensitivity, cap=100.0),
     y_label="First-priority presenting-concern category",
@@ -11653,381 +9036,9 @@ acidemia_severity_sensitivity_plot_path = render_manuscript_prevalence_panels(
 )
 note_export(acidemia_severity_sensitivity_plot_path)
 
-etiology_order = ["Opioid", "Neuromuscular", "OHS", "COPD", "CHF", "Infection (Pneumonia)", "Other/Unclassified"]
-etiology_categories = list(RFV_GROUP_ORDER)
-etiology_prevalence = summarize_multilabel_prevalence(
-    analytic_df,
-    strata="etiology_group",
-    grouped=True,
-)
-etiology_counts = (
-    etiology_prevalence.pivot_table(
-        index="etiology_group",
-        columns="category",
-        values="n_with_category",
-        fill_value=0,
-        observed=False,
-    )
-    .reindex(index=etiology_order, columns=etiology_categories, fill_value=0)
-)
-etiology_pct = (
-    etiology_prevalence.pivot_table(
-        index="etiology_group",
-        columns="category",
-        values="pct_of_encounters",
-        fill_value=0,
-        observed=False,
-    )
-    .reindex(index=etiology_order, columns=etiology_categories, fill_value=0)
-)
-etiology_workbook_path = write_excel_export(
-    "etiology_workbook",
-    {
-        "Etiology_Prevalence_Tidy": etiology_prevalence,
-        "Etiology_Percentages": etiology_pct.rename_axis("etiology_group").reset_index(),
-        "Etiology_Counts": etiology_counts.rename_axis("etiology_group").reset_index(),
-    },
-)
-etiology_totals = etiology_counts.sum(axis=1)
-fig, axes = plt.subplots(2, 3, figsize=get_figure_size("etiology_plot", height=8.3), sharex=True, sharey=True)
-max_pct = float(etiology_pct.max().max()) + 6.0
-for axis_index, (axis, category) in enumerate(zip(np.ravel(axes), etiology_categories, strict=False)):
-    series = etiology_pct[category].reindex(etiology_order[::-1])
-    y_positions = np.arange(len(series))
-    axis.hlines(y=y_positions, xmin=0, xmax=series.to_numpy(), color=ANALYSIS_COLORS["mid"], linewidth=2.1)
-    axis.plot(series.to_numpy(), y_positions, linestyle="none", marker=SERIES_MARKERS.get(category, "o"), color=SERIES_COLORS.get(category, ANALYSIS_COLORS["dark"]), markersize=6.5)
-    for y_pos, value in zip(y_positions, series.to_numpy(), strict=False):
-        axis.text(value + 0.5, y_pos, f"{value:.1f}%", va="center", ha="left", fontsize=FIGURE_STYLE["annotation_size"])
-    axis.set_title(category)
-    axis.set_xlim(0, max_pct)
-    axis.set_xlabel("Percent of admissions")
-    finish_axis(axis, x_grid=True, y_grid=False)
-    if axis_index % 3 == 0:
-        axis.set_yticks(y_positions)
-        axis.set_yticklabels([f"{group} (N={format_figure_n(etiology_totals[group])})" for group in series.index])
-        axis.set_ylabel("Etiology group")
-    else:
-        axis.set_yticks(y_positions)
-        axis.set_yticklabels([])
-fig.tight_layout()
-etiology_plot_path = save_and_render_figure(fig, "etiology_plot")
-note_export(etiology_workbook_path)
-note_export(etiology_plot_path)
-
-biochemical_df["resp_group"] = np.where(biochemical_df["has_group_respiratory"].eq(1), "Respiratory", "Non-respiratory")
-compensation_table = pd.crosstab(biochemical_df["comp_group"], biochemical_df["resp_group"])
-compensation_prop = compensation_table.div(compensation_table.sum(axis=1).replace(0, np.nan), axis=0).fillna(0)
-compensation_workbook_path = write_excel_export(
-    "compensation_workbook",
-    {"Sheet1": compensation_prop.rename_axis("comp_group").reset_index()},
-)
-fig, ax = plt.subplots(figsize=get_figure_size("compensation_plot", height=6.2))
-comp_order = ["Compensated", "Mild acidemia", "Moderate acidemia", "Severe acidemia"]
-compensation_prop.loc[[group for group in comp_order if group in compensation_prop.index]].plot(kind="bar", stacked=True, edgecolor="white", width=0.6, ax=ax, color=[ANALYSIS_COLORS["dark"], ANALYSIS_COLORS["mid"]])
-ax.set_ylabel("Proportion")
-ax.legend(title="Presentation", bbox_to_anchor=(1.02, 1), loc="upper left")
-ax.tick_params(axis="x", rotation=0)
-add_bar_hatches(ax, [SERIES_HATCHES["Respiratory"], SERIES_HATCHES["Non-respiratory"]])
-finish_axis(ax)
-fig.tight_layout()
-compensation_plot_path = save_and_render_figure(fig, "compensation_plot")
-note_export(compensation_workbook_path)
-note_export(compensation_plot_path)
-
-analytic_df["resp_group"] = np.where(analytic_df["has_group_respiratory"].eq(1), "Respiratory", "Non-respiratory")
-acuity_table = pd.crosstab(analytic_df["acuity_group"], analytic_df["resp_group"])
-acuity_prop = acuity_table.div(acuity_table.sum(axis=1).replace(0, np.nan), axis=0).fillna(0)
-acuity_workbook_path = write_excel_export(
-    "acuity_workbook",
-    {"Sheet1": acuity_prop.rename_axis("acuity_group").reset_index()},
-)
-fig, ax = plt.subplots(figsize=get_figure_size("acuity_plot", height=6.2))
-acuity_order = ["High acuity", "Moderate acuity", "Low acuity"]
-acuity_prop.loc[[group for group in acuity_order if group in acuity_prop.index]].plot(kind="bar", stacked=True, edgecolor="white", width=0.6, ax=ax, color=[ANALYSIS_COLORS["dark"], ANALYSIS_COLORS["mid"]])
-ax.set_ylabel("Proportion")
-ax.legend(title="Presentation", bbox_to_anchor=(1.02, 1), loc="upper left")
-ax.tick_params(axis="x", rotation=0)
-add_bar_hatches(ax, [SERIES_HATCHES["Respiratory"], SERIES_HATCHES["Non-respiratory"]])
-finish_axis(ax)
-fig.tight_layout()
-acuity_plot_path = save_and_render_figure(fig, "acuity_plot")
-note_export(acuity_workbook_path)
-note_export(acuity_plot_path)
-
-pco2_df = biochemical_df.loc[biochemical_df["qualifying_pco2_mmhg"].notna() & biochemical_df["qualifying_site_group"].notna()].copy()
-pco2_df["qualifying_site_label"] = pco2_df["qualifying_site_group"].map({"ABG": "Arterial (ABG)", "VBG": "Venous (VBG)", "UNKNOWN": "Other gas"}).fillna("Other gas")
-pco2_summary = pco2_df.groupby("qualifying_site_label")["qualifying_pco2_mmhg"].agg(median="median", q1=lambda series: series.quantile(0.25), q3=lambda series: series.quantile(0.75), count="count")
-pco2_workbook_path = write_excel_export("pco2_distribution_workbook", {"Sheet1": pco2_summary.reset_index()})
-pco2_summary = pco2_summary.sort_values("median")
-site_order = pco2_summary.index.tolist()
-fig, ax = plt.subplots(figsize=get_figure_size("pco2_distribution_plot", height=5.8))
-sns.boxplot(data=pco2_df, y="qualifying_site_label", x="qualifying_pco2_mmhg", order=site_order, color="#d9dde3", showfliers=False, width=0.55, ax=ax)
-for y_pos, site in enumerate(site_order):
-    row = pco2_summary.loc[site]
-    ax.plot(float(row["median"]), y_pos, marker="o", color=ANALYSIS_COLORS["dark"], markersize=7)
-    ax.text(float(row["q3"]) + 1.0, y_pos, f"Median {row['median']:.1f} [IQR {row['q1']:.1f}-{row['q3']:.1f}]   N={format_figure_n(row['count'])}", va="center", ha="left", fontsize=FIGURE_STYLE["annotation_size"])
-ax.set_xlabel("Qualifying pCO2 (mmHg)")
-ax.set_ylabel("Sampling site")
-ax.set_xlim(float(pco2_df["qualifying_pco2_mmhg"].min()) - 2.0, float(pco2_summary["q3"].max()) + 24.0)
-finish_axis(ax, x_grid=True, y_grid=False)
-fig.tight_layout()
-pco2_distribution_plot_path = save_and_render_figure(fig, "pco2_distribution_plot")
-note_export(pco2_workbook_path)
-note_export(pco2_distribution_plot_path)
-
-ph_dist = biochemical_df["ph_band"].dropna().value_counts(normalize=True).sort_index()
-hco3_dist = biochemical_df["hco3_band"].dropna().value_counts(normalize=True).sort_index()
-lactate_dist = biochemical_df["lactate_band"].dropna().value_counts(normalize=True).sort_index()
-acid_base_workbook_path = write_excel_export(
-    "acid_base_workbook",
-    {
-        "pH_Bands": (ph_dist.rename("proportion").rename_axis("band").reset_index(), False),
-        "HCO3_Bands": (hco3_dist.rename("proportion").rename_axis("band").reset_index(), False),
-        "Lactate_Bands": (lactate_dist.rename("proportion").rename_axis("band").reset_index(), False),
-    },
-)
-fig, axes = plt.subplots(1, 3, figsize=get_figure_size("acid_base_plot", height=5.9))
-for axis, dist, title in zip(axes, [ph_dist, hco3_dist, lactate_dist], ["pH bands", "HCO3 bands", "Lactate bands"], strict=False):
-    dist.plot(kind="bar", ax=axis, color=ANALYSIS_COLORS["dark"], edgecolor="white", alpha=0.85)
-    axis.set_title(title, fontweight="bold")
-    axis.set_xlabel("")
-    axis.set_ylabel("Proportion")
-    axis.tick_params(axis="x", rotation=35)
-    finish_axis(axis)
-fig.tight_layout()
-acid_base_plot_path = save_and_render_figure(fig, "acid_base_plot")
-note_export(acid_base_workbook_path)
-note_export(acid_base_plot_path)
 ```
 
-## Clinical outcomes and ventilation regression
-
-Retain the manuscript-adjacent outcomes figures and workbooks inside the merged notebook.
-
-```{python}
-#| label: hypercap-cc-nlp-analysis-cell-011c
-regression_df = biochemical_df.dropna(
-    subset=[
-        "ph_band",
-        "imv_flag",
-        "niv_flag",
-        "any_hypercap_icd",
-        "abg_hypercap_threshold",
-        "vbg_hypercap_threshold",
-    ]
-).copy()
-regression_df["resp_group"] = np.where(regression_df["has_group_respiratory"].eq(1), "Respiratory", "Non-respiratory")
-model_imv = smf.logit(
-    """
-    imv_flag ~ C(resp_group, Treatment(reference='Non-respiratory'))
-    + C(ph_band, Treatment(reference='≥7.35'))
-    + any_hypercap_icd
-    + abg_hypercap_threshold
-    + vbg_hypercap_threshold
-    """,
-    data=regression_df,
-).fit(disp=False)
-model_niv = smf.logit(
-    """
-    niv_flag ~ C(resp_group, Treatment(reference='Non-respiratory'))
-    + C(ph_band, Treatment(reference='≥7.35'))
-    + any_hypercap_icd
-    + abg_hypercap_threshold
-    + vbg_hypercap_threshold
-    """,
-    data=regression_df,
-).fit(disp=False)
-
-or_imv = model_or_table(model_imv)
-or_niv = model_or_table(model_niv)
-ventilation_regression_workbook_path = write_excel_export(
-    "ventilation_regression_workbook",
-    {
-        "IMV_Logistic_Regression": (or_imv.rename_axis("Predictor").reset_index(), False),
-        "NIV_Logistic_Regression": (or_niv.rename_axis("Predictor").reset_index(), False),
-    },
-)
-label_map = {
-    "Intercept": "Intercept",
-    "C(resp_group, Treatment(reference='Non-respiratory'))[T.Respiratory]": "Respiratory presentation",
-    "C(ph_band, Treatment(reference='≥7.35'))[T.7.20–7.29]": "pH 7.20–7.29",
-    "C(ph_band, Treatment(reference='≥7.35'))[T.7.30–7.34]": "pH 7.30–7.34",
-    "C(ph_band, Treatment(reference='≥7.35'))[T.<7.20]": "pH < 7.20",
-    "any_hypercap_icd": "ICD-positive",
-    "abg_hypercap_threshold": "Qualifying ABG",
-    "vbg_hypercap_threshold": "Qualifying VBG",
-}
-table_imv = publication_table(or_imv.drop(index="Intercept", errors="ignore").rename(index=label_map))
-table_niv = publication_table(or_niv.drop(index="Intercept", errors="ignore").rename(index=label_map))
-ventilation_regression_table_path = write_excel_export(
-    "ventilation_regression_table",
-    {"IMV_Final": table_imv, "NIV_Final": table_niv},
-)
-fig, axes = plt.subplots(1, 2, figsize=get_figure_size("ventilation_regression_plot", height=6.8), sharey=True)
-plot_forest_axis(axes[0], or_imv, title="Invasive mechanical ventilation (IMV)", label_map=label_map, color="#b42318")
-plot_forest_axis(axes[1], or_niv, title="Non-invasive ventilation (NIV)", label_map=label_map, color="#175cd3")
-fig.tight_layout()
-ventilation_regression_plot_path = save_and_render_figure(fig, "ventilation_regression_plot")
-note_export(ventilation_regression_workbook_path)
-note_export(ventilation_regression_table_path)
-note_export(ventilation_regression_plot_path)
-
-ph_outcome_summary = biochemical_df.dropna(subset=["imv_flag", "niv_flag", "ph_band"]).groupby("ph_band")[["imv_flag", "niv_flag"]].mean().reindex(PH_BAND_ORDER)
-route_outcome_df = analytic_df.dropna(subset=["imv_flag", "niv_flag"]).copy()
-route_summary = pd.DataFrame(
-    {
-        "ICD-positive": route_outcome_df.loc[route_outcome_df["any_hypercap_icd"].eq(1), ["imv_flag", "niv_flag"]].mean(),
-        "Arterial (ABG)": route_outcome_df.loc[route_outcome_df["abg_hypercap_threshold"].eq(1), ["imv_flag", "niv_flag"]].mean(),
-        "Venous (VBG)": route_outcome_df.loc[route_outcome_df["vbg_hypercap_threshold"].eq(1), ["imv_flag", "niv_flag"]].mean(),
-        "Other gas": route_outcome_df.loc[route_outcome_df["unknown_hypercap_threshold"].eq(1), ["imv_flag", "niv_flag"]].mean(),
-    }
-).T.reindex(ROUTE_ORDER)
-outcomes_by_ph_workbook_path = write_excel_export("outcomes_by_ph_workbook", {"Sheet1": ph_outcome_summary.reset_index()})
-outcomes_by_route_workbook_path = write_excel_export("outcomes_by_route_workbook", {"Sheet1": route_summary.rename_axis("group").reset_index()})
-
-fig, ax = plt.subplots(figsize=get_figure_size("ventilation_strategy_by_ph_plot", height=6.0))
-ph_outcome_summary.plot(kind="bar", ax=ax, color=["#b42318", "#175cd3"], edgecolor="white", width=0.7)
-ax.set_ylabel("Proportion")
-ax.set_xlabel("pH band")
-ax.legend(["IMV", "NIV"], title="Outcome")
-ax.tick_params(axis="x", rotation=0)
-add_bar_hatches(ax, [SERIES_HATCHES["IMV"], SERIES_HATCHES["NIV"]])
-finish_axis(ax)
-fig.tight_layout()
-ventilation_strategy_by_ph_plot_path = save_and_render_figure(fig, "ventilation_strategy_by_ph_plot")
-
-fig, ax = plt.subplots(figsize=get_figure_size("ventilation_strategy_by_route_plot", height=6.0))
-route_summary.plot(kind="bar", ax=ax, color=["#b42318", "#175cd3"], edgecolor="white", width=0.7)
-ax.set_ylabel("Proportion")
-ax.set_xlabel("Ascertainment indicator")
-ax.legend(["IMV", "NIV"], title="Outcome")
-ax.tick_params(axis="x", rotation=0)
-add_bar_hatches(ax, [SERIES_HATCHES["IMV"], SERIES_HATCHES["NIV"]])
-finish_axis(ax)
-fig.tight_layout()
-ventilation_strategy_by_route_plot_path = save_and_render_figure(fig, "ventilation_strategy_by_route_plot")
-note_export(outcomes_by_ph_workbook_path)
-note_export(outcomes_by_route_workbook_path)
-note_export(ventilation_strategy_by_ph_plot_path)
-note_export(ventilation_strategy_by_route_plot_path)
-
-clinical_ph_df = biochemical_df.dropna(subset=["imv_flag", "niv_flag", "ph_band", "hosp_los_days", "death_in_hosp"]).copy()
-clinical_route_df = analytic_df.dropna(subset=["imv_flag", "niv_flag", "hosp_los_days", "death_in_hosp"]).copy()
-clinical_ph_summary = clinical_ph_df.groupby("ph_band").agg(
-    imv_rate=("imv_flag", "mean"),
-    niv_rate=("niv_flag", "mean"),
-    mortality_rate=("death_in_hosp", "mean"),
-    los_median=("hosp_los_days", "median"),
-    los_q1=("hosp_los_days", lambda series: series.quantile(0.25)),
-    los_q3=("hosp_los_days", lambda series: series.quantile(0.75)),
-).reindex(PH_BAND_ORDER)
-clinical_route_rows = []
-for name, subset in {
-    "ICD-positive": clinical_route_df.loc[clinical_route_df["any_hypercap_icd"].eq(1)],
-    "Arterial (ABG)": clinical_route_df.loc[clinical_route_df["abg_hypercap_threshold"].eq(1)],
-    "Venous (VBG)": clinical_route_df.loc[clinical_route_df["vbg_hypercap_threshold"].eq(1)],
-    "Other gas": clinical_route_df.loc[clinical_route_df["unknown_hypercap_threshold"].eq(1)],
-}.items():
-    if subset.empty:
-        continue
-    clinical_route_rows.append(
-        {
-            "group": name,
-            "imv_rate": subset["imv_flag"].mean(),
-            "niv_rate": subset["niv_flag"].mean(),
-            "mortality_rate": subset["death_in_hosp"].mean(),
-            "los_median": subset["hosp_los_days"].median(),
-            "los_q1": subset["hosp_los_days"].quantile(0.25),
-            "los_q3": subset["hosp_los_days"].quantile(0.75),
-        }
-    )
-clinical_route_summary = pd.DataFrame(clinical_route_rows).set_index("group").reindex(ROUTE_ORDER).reset_index().rename(columns={"index": "group"})
-clinical_outcomes_by_ph_workbook = write_excel_export("clinical_outcomes_by_ph_workbook", {"Sheet1": clinical_ph_summary.reset_index()})
-clinical_outcomes_by_route_workbook = write_excel_export("clinical_outcomes_by_route_workbook", {"Sheet1": clinical_route_summary})
-
-fig, ax = plt.subplots(figsize=get_figure_size("clinical_outcomes_by_ph_plot", height=6.2))
-clinical_ph_summary[["imv_rate", "niv_rate", "mortality_rate"]].plot(kind="bar", ax=ax, color=["#b42318", "#175cd3", "#344054"], edgecolor="white", width=0.7)
-ax.set_ylabel("Proportion")
-ax.set_xlabel("pH band")
-ax.legend(["IMV rate", "NIV rate", "In-hospital mortality"], title="Outcome")
-ax.tick_params(axis="x", rotation=0)
-add_bar_hatches(ax, [SERIES_HATCHES["IMV"], SERIES_HATCHES["NIV"], SERIES_HATCHES["Mortality"]])
-finish_axis(ax)
-fig.tight_layout()
-clinical_outcomes_by_ph_plot_path = save_and_render_figure(fig, "clinical_outcomes_by_ph_plot")
-
-heatmap_ph_summary = clinical_ph_summary[["imv_rate", "niv_rate", "mortality_rate", "los_median"]].rename(columns={"imv_rate": "IMV", "niv_rate": "NIV", "mortality_rate": "Mortality", "los_median": "LOS_median"})
-heatmap_route_summary = clinical_route_summary.rename(columns={"group": "Ascertainment indicator", "imv_rate": "IMV", "niv_rate": "NIV", "mortality_rate": "Mortality", "los_median": "LOS_median"}).set_index("Ascertainment indicator")
-outcome_heatmap_summary_path = write_excel_export(
-    "outcome_heatmap_summary",
-    {
-        "Outcome_by_pH": heatmap_ph_summary.rename_axis("ph_band").reset_index(),
-        "Outcome_by_Route": heatmap_route_summary.rename_axis("Ascertainment indicator").reset_index(),
-    },
-)
-
-fig, axes = plt.subplots(1, 2, figsize=get_figure_size("outcome_rates_and_los_by_ph_plot", height=5.8), sharey=True, gridspec_kw={"width_ratios": [1.6, 1.0]})
-rate_ax, los_ax = axes
-ph_group_order = heatmap_ph_summary.index.tolist()
-y_positions = np.arange(len(ph_group_order))
-for offset, metric in zip([-0.18, 0.0, 0.18], ["IMV", "NIV", "Mortality"], strict=False):
-    values = heatmap_ph_summary.loc[ph_group_order, metric].to_numpy(dtype=float) * 100
-    rate_ax.plot(values, y_positions + offset, linestyle="none", marker=SERIES_MARKERS[metric], color=SERIES_COLORS[metric], markersize=6.5, label=metric)
-    for x_value, y_value in zip(values, y_positions + offset, strict=False):
-        rate_ax.text(x_value + 0.9, y_value, f"{x_value:.1f}%", va="center", ha="left", fontsize=FIGURE_STYLE["annotation_size"])
-rate_ax.set_xlabel("Rate (%)")
-rate_ax.set_yticks(y_positions)
-rate_ax.set_yticklabels(ph_group_order)
-rate_ax.set_title("Ventilation and mortality rates")
-finish_axis(rate_ax, x_grid=True, y_grid=False)
-rate_ax.legend(frameon=False, loc="lower right")
-los_values = heatmap_ph_summary.loc[ph_group_order, "LOS_median"].to_numpy(dtype=float)
-los_ax.barh(y_positions, los_values, color=ANALYSIS_COLORS["mid"], edgecolor="white", height=0.55)
-for x_value, y_value in zip(los_values, y_positions, strict=False):
-    los_ax.text(x_value + 0.2, y_value, f"{x_value:.1f} d", va="center", ha="left", fontsize=FIGURE_STYLE["annotation_size"])
-los_ax.set_xlabel("Median LOS (days)")
-los_ax.set_title("Hospital length of stay")
-finish_axis(los_ax, x_grid=True, y_grid=False)
-los_ax.set_yticks(y_positions)
-los_ax.set_yticklabels([])
-fig.tight_layout()
-outcome_rates_and_los_by_ph_plot_path = save_and_render_figure(fig, "outcome_rates_and_los_by_ph_plot")
-
-fig, axes = plt.subplots(1, 2, figsize=get_figure_size("outcome_rates_and_los_by_route_plot", height=5.8), sharey=True, gridspec_kw={"width_ratios": [1.6, 1.0]})
-rate_ax, los_ax = axes
-route_group_order = ordered_categories(heatmap_route_summary.index.tolist(), ROUTE_ORDER)
-y_positions = np.arange(len(route_group_order))
-for offset, metric in zip([-0.18, 0.0, 0.18], ["IMV", "NIV", "Mortality"], strict=False):
-    values = heatmap_route_summary.loc[route_group_order, metric].to_numpy(dtype=float) * 100
-    rate_ax.plot(values, y_positions + offset, linestyle="none", marker=SERIES_MARKERS[metric], color=SERIES_COLORS[metric], markersize=6.5, label=metric)
-    for x_value, y_value in zip(values, y_positions + offset, strict=False):
-        rate_ax.text(x_value + 0.9, y_value, f"{x_value:.1f}%", va="center", ha="left", fontsize=FIGURE_STYLE["annotation_size"])
-rate_ax.set_xlabel("Rate (%)")
-rate_ax.set_yticks(y_positions)
-rate_ax.set_yticklabels(route_group_order)
-rate_ax.set_title("Ventilation and mortality rates")
-finish_axis(rate_ax, x_grid=True, y_grid=False)
-rate_ax.legend(frameon=False, loc="lower right")
-los_values = heatmap_route_summary.loc[route_group_order, "LOS_median"].to_numpy(dtype=float)
-los_ax.barh(y_positions, los_values, color=ANALYSIS_COLORS["mid"], edgecolor="white", height=0.55)
-for x_value, y_value in zip(los_values, y_positions, strict=False):
-    los_ax.text(x_value + 0.2, y_value, f"{x_value:.1f} d", va="center", ha="left", fontsize=FIGURE_STYLE["annotation_size"])
-los_ax.set_xlabel("Median LOS (days)")
-los_ax.set_title("Hospital length of stay")
-finish_axis(los_ax, x_grid=True, y_grid=False)
-los_ax.set_yticks(y_positions)
-los_ax.set_yticklabels([])
-fig.tight_layout()
-outcome_rates_and_los_by_route_plot_path = save_and_render_figure(fig, "outcome_rates_and_los_by_route_plot")
-note_export(clinical_outcomes_by_ph_workbook)
-note_export(clinical_outcomes_by_route_workbook)
-note_export(clinical_outcomes_by_ph_plot_path)
-note_export(outcome_heatmap_summary_path)
-note_export(outcome_rates_and_los_by_ph_plot_path)
-note_export(outcome_rates_and_los_by_route_plot_path)
-```
-
-## Manuscript and retained-figure manifest
+## Manuscript figure manifest
 
 Bind figure filenames to captions, denominators, and comparison statements in the merged notebook.
 
@@ -12048,26 +9059,6 @@ figure_denominator_map = {
     "figure_s8_png": len(recognition_df),
     "figure_s9_png": len(bicarbonate_df),
     "figure_s10_png": len(imv_timing_gas_df),
-    "ascertainment_flow_diagram": len(analytic_df),
-    "time_to_gas_plot": len(plot_time_df),
-    "recognition_by_pco2_plot": len(recognition_df),
-    "ascertainment_overlap_plot": len(analytic_df),
-    "etiology_plot": len(analytic_df),
-    "compensation_plot": int(biochemical_df["comp_group"].notna().sum()),
-    "candidate_compensation_matrix_plot": len(candidate_compensation_df),
-    "acuity_plot": len(analytic_df),
-    "pco2_distribution_plot": len(pco2_df),
-    "acid_base_plot": len(biochemical_df),
-    "ventilation_regression_plot": len(regression_df),
-    "ventilation_strategy_by_ph_plot": int(biochemical_df["ph_band"].notna().sum()),
-    "ventilation_strategy_by_route_plot": len(route_outcome_df),
-    "clinical_outcomes_by_ph_plot": len(clinical_ph_df),
-    "outcome_rates_and_los_by_ph_plot": len(clinical_ph_df),
-    "outcome_rates_and_los_by_route_plot": len(clinical_route_df),
-    "sensitivity_route_plot": len(analytic_df),
-    "sensitivity_age_plot": len(analytic_df),
-    "acidemia_severity_sensitivity_plot": len(ph_df),
-    "timing_acidemia_sensitivity_plot": len(acidemia_timing_df),
 }
 figure_manifest_path = write_figure_manifest(figure_denominator_map)
 note_export(figure_manifest_path)
@@ -12150,14 +9141,7 @@ obsolete_manuscript_paths = [
 ]
 for obsolete_path in obsolete_manuscript_paths:
     quiet_unlink(obsolete_path, verbose=VERBOSE_RENDER)
-expected_outputs = [
-    *registered_excel_paths,
-    *manuscript_expected_paths,
-    upset_output_path,
-    rfv_upset_output_path,
-    timing_prevalence_panel_plot_path,
-    timing_ci_plot_path,
-]
+expected_outputs = list(dict.fromkeys([*registered_excel_paths, *manuscript_expected_paths]))
 
 verification_rows = []
 for output_path in expected_outputs:
@@ -12560,12 +9544,6 @@ analysis_manifest["imv_source_provenance_path"] = _manifest_relpath(IMV_SOURCE_P
 analysis_manifest["imv_source_provenance_sha256"] = imv_source_provenance_sha256
 analysis_manifest["outputs"] = {
     "registered_excel_exports": analysis_export_registry,
-    "upset_output_path": _manifest_relpath(upset_output_path),
-    "rfv_upset_output_path": _manifest_relpath(rfv_upset_output_path),
-    "timing_prevalence_panel_plot_path": _manifest_relpath(timing_prevalence_panel_plot_path),
-    "timing_ci_plot_path": _manifest_relpath(timing_ci_plot_path),
-    "rfv_comorbidity_workbook_path": _manifest_relpath(rfv_comorbidity_workbook_path),
-    "rfv_comorbidity_heatmap_path": _manifest_relpath(rfv_comorbidity_heatmap_path),
     "analysis_qc_json_path": _manifest_relpath(analysis_qc_json_path),
     "analysis_qc_csv_path": _manifest_relpath(analysis_qc_csv_path),
 }

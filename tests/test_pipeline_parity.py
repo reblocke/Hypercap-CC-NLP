@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from hypercap_cc_nlp.pipeline_audit import ANALYSIS_EXPORT_FILENAMES
 from hypercap_cc_nlp.pipeline_parity import (
+    JUPYTER_ANALYSIS_EXPORT_FILENAMES,
     capture_jupyter_baseline,
     compare_current_to_baseline,
     resolve_baseline_dir,
@@ -74,7 +74,7 @@ def _write_required_workspace_artifacts(work_dir: Path) -> None:
 
     current_results_dir = results_dir(work_dir)
     current_results_dir.mkdir(parents=True, exist_ok=True)
-    for name in ANALYSIS_EXPORT_FILENAMES:
+    for name in JUPYTER_ANALYSIS_EXPORT_FILENAMES:
         output_path = current_results_dir / name
         if output_path.suffix.lower() == ".xlsx":
             pd.DataFrame({"x": [1.0, 2.0]}).to_excel(output_path, index=False)
@@ -138,7 +138,7 @@ def test_compare_analysis_sheet_shape_mismatch_is_fail(tmp_path: Path) -> None:
     _write_required_workspace_artifacts(tmp_path)
     baseline = capture_jupyter_baseline(tmp_path, baseline_id="baseline4")
 
-    target_name = next(name for name in ANALYSIS_EXPORT_FILENAMES if name.endswith(".xlsx"))
+    target_name = next(name for name in JUPYTER_ANALYSIS_EXPORT_FILENAMES if name.endswith(".xlsx"))
     target = results_dir(tmp_path) / target_name
     pd.DataFrame({"x": [1.0]}).to_excel(target, index=False)
     report = compare_current_to_baseline(

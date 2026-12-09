@@ -1,4 +1,4 @@
-analysis_version: "2026-06-submission"
+analysis_version: "2026-12-submission-refactor"
 unit_of_analysis: "hospital admission linked to ED presentation"
 rfv_taxonomy:
   category_system: "current package NHAMCS RFV categories"
@@ -12,6 +12,7 @@ hypercapnia_evidence:
   vbg_pco2_threshold_mmhg: 50
   unknown_pco2_threshold_mmhg: 50
   early_windows_hours: [6, 24]
+  early_gas_timing_rule: "first qualifying gas <6 h or <=24 h after ED anchor"
 acid_base:
   ph_bands: ["<7.20", "7.20-7.24", "7.25-7.29", "7.30-7.34", "7.35-7.44", ">=7.45"]
   hco3_bands_mmol_l: ["<22", "22-27", "28-33", ">=34"]
@@ -23,7 +24,7 @@ sensitivity_analyses:
   abg_only: true
   vbg_only: true
   exclude_unknown_gas: true
-  icd10_era: true
+  icd10_era: false  # No accepted ICD-era sensitivity was generated for this manuscript.
   administrative_only_exclusion: true
   first_priority_rfv: true
   stricter_pco2_thresholds: true
@@ -42,6 +43,12 @@ imv_qualifying_gas_timing:
   includes_niv: false
   changes_primary_cohort: false
   causal_attribution: false
+submission_review:
+  pending_scientific_correction:
+    - "Qualifying-gas pH pairing for Figures 4 and S4"
+    - "Legacy IMV flag for Table 1"
+    - "Stricter PCO2 threshold analysis"
+    - "Category-specific validation F1"
 models:
   new_regression_models: false
   new_prediction_models: false

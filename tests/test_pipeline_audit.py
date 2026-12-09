@@ -110,6 +110,20 @@ def _write_minimal_required_artifacts(tmp_path: Path) -> None:
             output_path.write_bytes(b"placeholder")
 
 
+def test_missing_imv_sensitivity_workbook_fails_submission_audit(tmp_path: Path) -> None:
+    _write_minimal_required_artifacts(tmp_path)
+    workbook = results_dir(tmp_path) / "IMV_Qualifying_Gas_Timing_Sensitivity.xlsx"
+    workbook.unlink(missing_ok=True)
+
+    report = load_and_validate_artifacts(tmp_path, run_started_at_utc=_past_iso())
+    checks = report["artifact_checks"]
+    key = next(name for name, check in checks.items() if check["path"] == str(workbook))
+    assert any(
+        finding["code"] == "missing_artifact" and finding["message"].endswith(key)
+        for finding in report["findings"]
+    )
+
+
 def test_load_and_validate_artifacts_missing_artifacts_is_hard_fail(tmp_path: Path) -> None:
     result = load_and_validate_artifacts(tmp_path, run_started_at_utc=_past_iso())
     codes = {finding["code"] for finding in result["findings"]}

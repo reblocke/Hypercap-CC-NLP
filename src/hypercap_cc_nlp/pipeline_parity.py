@@ -14,7 +14,7 @@ from typing import Any
 
 import pandas as pd
 
-from .pipeline_audit import ANALYSIS_EXPORT_FILENAMES, KEY_QA_METRICS
+from .pipeline_audit import KEY_QA_METRICS
 from .workflow_contracts import (
     CANONICAL_COHORT_FILENAME,
     CANONICAL_NLP_FILENAME,
@@ -26,6 +26,21 @@ from .workflow_contracts import (
 
 BASELINE_ROOT = Path("artifacts") / "qa" / "baselines" / "jupyter"
 PARITY_ROOT = Path("debug") / "pipeline_parity"
+
+# The pre-Quarto migration control compares the original ten exports.
+JUPYTER_ANALYSIS_EXPORT_FILENAMES: tuple[str, ...] = (
+    "RFV_Labels_Per_Encounter_Summary.xlsx",
+    "Symptom_Composition_by_Hypercapnia_Definition.xlsx",
+    "Symptom_Composition_Pivot_ChartReady.xlsx",
+    "Symptom_Composition_by_ABG_VBG_Overlap.xlsx",
+    "Symptom_Composition_by_Gas_Source_Overlap.xlsx",
+    "Symptom_Composition_by_ICD_Gas_Overlap.xlsx",
+    "ICD_Positive_Subset_Breakdown.xlsx",
+    "ICD_vs_Gas_Performance.xlsx",
+    "Ascertainment_Overlap_Intersections.xlsx",
+    "Ascertainment_Overlap_UpSet.png",
+)
+
 
 @dataclass(frozen=True)
 class MetricThreshold:
@@ -96,7 +111,7 @@ def _required_artifact_map(work_dir: Path) -> dict[str, Path]:
         cohort_qc_dir.relative_to(work_dir) / "qa_summary.json",
         rater_dir.relative_to(work_dir) / "R3_vs_NLP_join_audit.json",
         rater_dir.relative_to(work_dir) / "R3_vs_NLP_summary.txt",
-        *(base_results_dir.relative_to(work_dir) / name for name in ANALYSIS_EXPORT_FILENAMES),
+        *(base_results_dir.relative_to(work_dir) / name for name in JUPYTER_ANALYSIS_EXPORT_FILENAMES),
     )
     return {str(path): work_dir / path for path in required_relative_artifacts}
 
@@ -204,7 +219,7 @@ def _build_snapshot(work_dir: Path) -> dict[str, Any]:
 
     analysis_signatures = {
         name: _analysis_file_signature(results_dir(work_dir) / name)
-        for name in ANALYSIS_EXPORT_FILENAMES
+        for name in JUPYTER_ANALYSIS_EXPORT_FILENAMES
     }
     rater_join_audit = _read_json(
         rater_qa_dir(work_dir) / "R3_vs_NLP_join_audit.json"
@@ -407,7 +422,7 @@ def _analysis_signature_findings(
     current_analysis: dict[str, Any],
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
-    for file_name in ANALYSIS_EXPORT_FILENAMES:
+    for file_name in JUPYTER_ANALYSIS_EXPORT_FILENAMES:
         baseline_present = file_name in baseline_analysis
         current_present = file_name in current_analysis
         if not baseline_present and current_present:
