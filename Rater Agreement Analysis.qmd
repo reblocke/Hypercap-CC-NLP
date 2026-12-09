@@ -280,6 +280,7 @@ BENCHMARK_SOURCE_REQUESTED = str(CONFIG["benchmark_source"])
 RATERS_OUTPUT_DIR = Path(CONFIG["raters_output_dir"])
 NLP_OUTPUT_DIR = Path(CONFIG["nlp_output_dir"])
 RESULTS_DATE = os.getenv("RESULTS_DATE", datetime.now().strftime("%Y-%m-%d")).strip() or datetime.now().strftime("%Y-%m-%d")
+CLASSIFIER_RESULTS_DATE = os.getenv("RATER_CLASSIFIER_RESULTS_DATE", "").strip() or RESULTS_DATE
 RESULTS_DIR = WORK_DIR / "Results" / RESULTS_DATE
 
 # Fail fast for the benchmark source that will actually be used. Direct
@@ -1079,6 +1080,62 @@ def multilabel_confusion_matrix(
     return matrix.reset_index()
 
 
+def validation_prevalence_discrepancy(
+    gold_sets: list[set[str]], pred_sets: list[set[str]], patient_ids,
+    *, n_boot: int = 2000, seed: int = 20260607,
+) -> pd.DataFrame:
+    """Estimate paired NLP-minus-adjudication prevalence within the sampled admissions."""
+    patients = pd.Series(patient_ids, dtype="string").str.strip()
+    n = len(gold_sets)
+    if n == 0 or not (n == len(pred_sets) == len(patients)):
+        raise ValueError("Validation prevalence requires one patient ID and prediction per adjudicated visit.")
+    if patients.isna().any() or patients.eq("").any() or n_boot < 1:
+        raise ValueError("Validation prevalence requires observed patient IDs and positive bootstrap replicates.")
+    groups = {
+        "Respiratory": {"RVC-SYM-RESP"},
+        "Administrative": {"RVC-ADMIN"},
+        "Digestive": {"RVC-SYM-DIG"},
+        "Injuries & adverse effects": {"RVC-INJ"},
+        "Nervous": {"RVC-SYM-NERV"},
+    }
+    # Administrative is a canonical category within the manuscript's broad Other group.
+    # UNCL alone and empty sets stay in the denominator and do not imply a clinical RFV.
+    groups["Other grouped RFV categories"] = set(RVC_CODE_TO_LABEL).difference({
+        "RVC-SYM-RESP", "RVC-SYM-CIRC", "RVC-SYM-DIG", "RVC-SYM-NERV", "RVC-INJ", "RVC-UNCL",
+    })
+    gold = np.array([[bool(labels & codes) for codes in groups.values()] for labels in gold_sets])
+    pred = np.array([[bool(labels & codes) for codes in groups.values()] for labels in pred_sets])
+    cluster, identities = pd.factorize(patients, sort=True)
+    n_patients = len(identities)
+    cluster_n = np.bincount(cluster, minlength=n_patients)
+    cluster_difference = np.zeros((n_patients, len(groups)), dtype=int)
+    np.add.at(cluster_difference, cluster, pred.astype(int) - gold.astype(int))
+    draws = np.random.default_rng(seed).integers(0, n_patients, size=(n_boot, n_patients))
+    bootstrap_pp = 100 * cluster_difference[draws].sum(axis=1) / cluster_n[draws].sum(axis=1)[:, None]
+    lower, upper = np.quantile(bootstrap_pp, [0.025, 0.975], axis=0)
+    rows = []
+    for j, (label, codes) in enumerate(groups.items()):
+        g, p = gold[:, j], pred[:, j]
+        tp, fp = int((g & p).sum()), int((~g & p).sum())
+        fn, tn = int((g & ~p).sum()), int((~g & ~p).sum())
+        rows.append({
+            "category": label,
+            "canonical_label": RVC_CODE_TO_LABEL[next(iter(codes))] if len(codes) == 1 else None,
+            "manuscript_group": "Other grouped RFV categories" if label == "Administrative" else label,
+            "n_admissions": n, "n_patients": n_patients,
+            "human_positive": tp + fn, "nlp_positive": tp + fp,
+            "human_pct": 100 * (tp + fn) / n, "nlp_pct": 100 * (tp + fp) / n,
+            "tp": tp, "fp": fp, "fn": fn, "tn": tn,
+            "sensitivity": tp / (tp + fn) if tp + fn else np.nan,
+            "specificity": tn / (tn + fp) if tn + fp else np.nan,
+            "discrepancy_pp": 100 * (fp - fn) / n,
+            "ci_low_pp": lower[j], "ci_high_pp": upper[j],
+            "valid_replicates": int(np.isfinite(bootstrap_pp[:, j]).sum()),
+            "bootstrap_replicates": n_boot, "bootstrap_seed": seed,
+        })
+    return pd.DataFrame(rows)
+
+
 def grouped_rfv_code(code: str) -> str:
     """Collapse canonical RFV codes to broader groups for compact confusion summaries."""
     if code.startswith("RVC-SYM-"):
@@ -1142,6 +1199,30 @@ def render_latex_longtable(
 
 
 # --- Input/sheet validation helpers -------------------------------------------
+
+def read_direct_classifier_receipt(
+    work_dir: Path, classifier_date: str, annotation_sheet: str, expected_rows: int,
+) -> tuple[dict, str]:
+    """Require a clean, date-matched source and complete hashes for the direct benchmark."""
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", classifier_date):
+        raise ValueError("Classifier results date must be YYYY-MM-DD.")
+    path = work_dir / "MIMIC tabular data/prior runs" / f"{classifier_date} classifier_run_manifest.json"
+    content = path.read_bytes()
+    producer = json.loads(content)
+    evidence = producer.get("annotation_benchmark", {})
+    identity = producer.get("git", {})
+    hashes = [evidence.get(k) for k in ("source_sha256", "output_sha256", "visit_sha256", "segment_sha256")]
+    hashes.append(producer.get("outputs", {}).get("canonical_output_sha256"))
+    if (
+        producer.get("stage") != "classifier" or producer.get("results_date") != classifier_date
+        or identity.get("dirty") is not False or not re.fullmatch(r"[0-9a-f]{40}", identity.get("commit") or "")
+        or evidence.get("status") != "written" or evidence.get("sheet_name") != annotation_sheet
+        or evidence.get("rows") != expected_rows
+        or any(not re.fullmatch(r"[0-9a-f]{64}", h or "") for h in hashes)
+    ):
+        raise ValueError("Dated classifier receipt does not identify a clean, hash-linked direct benchmark.")
+    return producer, hashlib.sha256(content).hexdigest()
+
 
 def read_verified_sheet(path: Path, sheet: int | str, expected_sha256: str) -> pd.DataFrame:
     """Parse exactly the bytes the classifier hashed for this benchmark."""
@@ -2431,15 +2512,21 @@ use_direct_annotation_benchmark = (
     or (BENCHMARK_SOURCE_REQUESTED == "auto" and DIRECT_BENCHMARK_COMPLETE)
 )
 direct_evidence = {}
+classifier_source = {}
+if CLASSIFIER_RESULTS_DATE != RESULTS_DATE and not use_direct_annotation_benchmark:
+    raise ValueError("A prior classifier run requires the complete direct benchmark for verified replay.")
 if use_direct_annotation_benchmark:
-    producer_path = WORK_DIR / "MIMIC tabular data/prior runs" / f"{RESULTS_DATE} classifier_run_manifest.json"
-    producer_bytes = producer_path.read_bytes()
-    producer = json.loads(producer_bytes)
+    producer, classifier_receipt_sha256 = read_direct_classifier_receipt(
+        WORK_DIR, CLASSIFIER_RESULTS_DATE, ANNOTATION_SHEET, R3_NLP_TARGET_SAMPLE_N,
+    )
     direct_evidence = producer["annotation_benchmark"]
-    if (producer["stage"] != "classifier" or producer["results_date"] != RESULTS_DATE
-            or direct_evidence["status"] != "written" or direct_evidence["sheet_name"] != ANNOTATION_SHEET
-            or direct_evidence["rows"] != R3_NLP_TARGET_SAMPLE_N):
-        raise ValueError("Dated classifier receipt does not identify the expected full direct annotation benchmark.")
+    classifier_source = {
+        "classifier_results_date": CLASSIFIER_RESULTS_DATE,
+        "classifier_commit": producer["git"]["commit"],
+        "classifier_receipt_sha256": classifier_receipt_sha256,
+        "canonical_output_sha256": producer["outputs"]["canonical_output_sha256"],
+        "model_revision": producer["model_metadata"]["model_revision"],
+    }
     annotation_frame = read_verified_sheet(ANNOTATION_PATH, ANNOTATION_SHEET, direct_evidence["source_sha256"])
 else:
     annotation_frame = read_sheet_checked(ANNOTATION_PATH, ANNOTATION_SHEET)
@@ -2698,10 +2785,13 @@ def _cohort_overlap_not_run(reason: str, error: str = "") -> None:
 
 
 # Step 2: Load cohort-overlap NLP outputs for the secondary audit and optional fallback.
+if use_direct_annotation_benchmark and NLP_PATH.exists():
+    df_nlp_cohort = read_verified_sheet(NLP_PATH, NLP_SHEET, classifier_source["canonical_output_sha256"])
 try:
     if use_direct_annotation_benchmark and not NLP_PATH.exists():
         raise FileNotFoundError(f"Cohort NLP workbook not found: {NLP_PATH}")
-    df_nlp_cohort = read_sheet_checked(NLP_PATH, NLP_SHEET)
+    if not use_direct_annotation_benchmark:
+        df_nlp_cohort = read_sheet_checked(NLP_PATH, NLP_SHEET)
     cohort_present_name_cols = [c for c in nlp_name_cols if c in df_nlp_cohort.columns]
     nlp_present_keys = [column for column in nlp_key_candidates if column in df_nlp_cohort.columns]
     validate_required_columns(df_nlp_cohort, nlp_present_keys, "Cohort NLP sheet")
@@ -2735,7 +2825,7 @@ try:
         key_diagnostics=cohort_join_key_diagnostics,
     )
 except Exception as exc:
-    if not use_direct_annotation_benchmark:
+    if not use_direct_annotation_benchmark or CLASSIFIER_RESULTS_DATE != RESULTS_DATE:
         raise
     _cohort_overlap_not_run(
         "final-cohort overlap join remains a secondary diagnostic and was not run",
@@ -3432,7 +3522,30 @@ benchmark_notes = pd.DataFrame(
     ]
 )
 cohort_overlap_audit_table = pd.DataFrame([cohort_overlap_join_audit])
+if benchmark_source == "annotation_direct":
+    # The enrollment design below was recovered for this specific adjudicated source.
+    if direct_evidence["source_sha256"] != "d47113aeab92b4cffb3e6f1d77343afb0a406179161d9b2e811dd0d9deda397a":
+        raise ValueError("The annotation source differs from the historical patient sampling frame.")
+    if df_join["subject_id"].nunique(dropna=True) != len(df_join):
+        raise ValueError("The validation sample must contain one admission per distinct historical patient.")
+    discrepancy = validation_prevalence_discrepancy(
+        r3_sets_join, nlp_sets, df_join["subject_id"], n_boot=2000, seed=BOOTSTRAP_SEED,
+    )
+    discrepancy["sampling_design"] = (
+        "Simple random sample of 160 of 21,136 historical patients, seed 42, one earliest "
+        "admission with a nonempty ED complaint per patient. Equal patient inclusion probabilities."
+    )
+    discrepancy["inference_scope"] = (
+        "Paired validation-sample discrepancy. The historical first-admission sampling frame "
+        "does not support correction of prevalence in the full admission cohort."
+    )
+    discrepancy["overlap_with_analysis_admissions"] = (
+        cohort_overlap_join_audit["matched_rows"] if cohort_overlap_join_audit["key_strategy"] != "not_run" else None
+    )
+
 with pd.ExcelWriter(rater_supplement_tables_path, engine="openpyxl") as writer:
+    if benchmark_source == "annotation_direct":
+        discrepancy.to_excel(writer, sheet_name="prevalence_discrepancy", index=False)
     rater_annotation_examples.to_excel(writer, sheet_name="annotation_examples", index=False)
     rvc_grouped_mapping.to_excel(writer, sheet_name="grouped_mapping", index=False)
     rater_denominator_summary.to_excel(writer, sheet_name="matched_denominators", index=False)
@@ -3493,7 +3606,8 @@ input_manifest = {
     "join_audit": join_audit,
     "cohort_overlap_join_audit": cohort_overlap_join_audit,
     "direct_input_sha256": {k: v for k, v in direct_evidence.items() if k.endswith("_sha256")},
-    "classifier_receipt_sha256": hashlib.sha256(producer_bytes).hexdigest() if direct_evidence else None,
+    "classifier_receipt_sha256": classifier_source.get("classifier_receipt_sha256"),
+    "classifier_source": classifier_source,
     "matched_key_hash_count": int(len(matched_key_hashes)),
     "unmapped_label_count": unmapped_label_count,
 }
@@ -3508,7 +3622,10 @@ rater_run_manifest = collect_run_manifest(
 
 
 rater_run_manifest["stage"] = "rater"
+rater_run_manifest["results_date"] = RESULTS_DATE
 rater_run_manifest["inputs"] = {
+    "classifier_source": classifier_source,
+    "direct_input_sha256": input_manifest["direct_input_sha256"],
     "annotation_path": _manifest_relpath(ANNOTATION_PATH),
     "annotation_sheet": ANNOTATION_SHEET,
     "nlp_path": _manifest_relpath(NLP_PATH),

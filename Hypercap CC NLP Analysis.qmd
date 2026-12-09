@@ -3078,6 +3078,8 @@ MANUSCRIPT_ASSET_FILENAMES = {
     "table_1_pdf": "Table 1.pdf",
     "table_2_xlsx": "Table 2.xlsx",
     "table_2_pdf": "Table 2.pdf",
+    "table_3_xlsx": "Table 3.xlsx",
+    "table_3_pdf": "Table 3.pdf",
     "figure_1_pdf": "Figure 1.pdf",
     "figure_2_xlsx": "Figure 2.xlsx",
     "figure_2_png": "Figure 2.png",
@@ -3110,6 +3112,7 @@ SECONDARY_OUTPUT_FILENAMES = {
     "outputs_readme": "OUTPUTS_README.md",
     "acid_base_source_missingness": "Supplementary_Table_Acid_Base_Source_Missingness.xlsx",
     "sensitivity_suite": "Sensitivity_Analysis_Suite.xlsx",
+    "presentation_timing_supplement": "Presentation_Timing_Supplement.xlsx",
     "first_admission_sensitivity": "First_Admission_Sensitivity.xlsx",
     "timing_safeguard_rfv_comparison": "Timing_Safeguard_RFV_Comparison.xlsx",
     "imv_qualifying_gas_timing_sensitivity": "IMV_Qualifying_Gas_Timing_Sensitivity.xlsx",
@@ -4661,7 +4664,7 @@ SUBMISSION_SHEETS = {
     "Rater_Benchmark_Supplement_Tables.xlsx": (
         "grouped_mapping", "matched_denominators", "headline_metrics", "set_agreement_ci",
         "per_category_metrics", "per_category_ci", "confusion_canonical", "confusion_grouped",
-        "grouped_confusion_key", "benchmark_notes",
+        "grouped_confusion_key", "benchmark_notes", "prevalence_discrepancy",
     ),
 }
 SUBMISSION_SOURCE_NOTEBOOK = "Hypercap CC NLP Analysis.qmd"
@@ -4690,6 +4693,10 @@ SUBMISSION_TABLE_SPECS = {
     "Table 2": {
         "title": "NLP-derived NHAMCS RFV category prevalence",
         "intended_caption": "Admission-level multi-label NHAMCS RFV category prevalence in the analytic cohort. Counts and percentages reflect admissions with each RFV category; categories are not mutually exclusive, and 95% confidence intervals use patient-cluster bootstrap.",
+    },
+    "Table 3": {
+        "title": "Presenting concerns by qualifying gas and observed IMV timing",
+        "intended_caption": "Admission-level presenting concerns across five overlapping populations. Signed differences in percentage points compare each population with the indicated reference. Confidence intervals use paired patient-cluster bootstrap draws.",
     },
 }
 SUBMISSION_FORBIDDEN_ASSET_PATTERNS = (
@@ -4781,7 +4788,17 @@ def build_submission_asset_allowlist() -> list[dict[str, object]]:
             manuscript_label=label, main_or_supplement="main", title=spec["title"],
             intended_caption=spec["intended_caption"], asset_type="table",
         ))
+    rows.append(submission_asset_spec(
+        "Table 3.pdf", file_name="Table_3.pdf", manuscript_label="Table 3",
+        main_or_supplement="main", title=SUBMISSION_TABLE_SPECS["Table 3"]["title"],
+        intended_caption=SUBMISSION_TABLE_SPECS["Table 3"]["intended_caption"], asset_type="table",
+        source_data_file="Table 3.xlsx",
+    ))
     supporting_workbooks = {
+        "Presentation_Timing_Supplement.xlsx": (
+            "Presenting concerns and observed IMV timing",
+            "Canonical and grouped RFVs, clinical composition, direct timing contrasts, timestamp windows, signed gaps and source concordance."
+        ),
         "IMV_Qualifying_Gas_Timing_Sensitivity.xlsx": (
             "IMV timing sensitivity workbook", "Observed IMV timing, RFV prevalence and paired contrasts."
         ),
@@ -4814,7 +4831,7 @@ def build_submission_asset_allowlist() -> list[dict[str, object]]:
             main_or_supplement="supplement", title=title, intended_caption=(
                 "Classifier configuration, category definitions and normalization resources."
                 if producer == "classifier" else
-                "Adjudicated benchmark denominators, agreement, class-specific F1 and defined bootstrap draws."
+                "Adjudicated benchmark denominators, agreement, class-specific F1, paired NLP-minus-human prevalence discrepancies and defined bootstrap draws."
             ),
             source_data_file=filename, asset_type="methods_tables", conversion="selected_sheets",
             required_asset=False, producer_stage=producer,
@@ -5100,9 +5117,11 @@ def build_submission_manifest(
         "Figure S10": "blood-gas-positive admissions partitioned by observed IMV timing relative to the qualifying gas",
         "Table 1": "broad EHR hypercapnia cohort and mutually exclusive ascertainment strata",
         "Table 2": "broad EHR hypercapnia cohort",
+        "Table 3": "broad cohort and overlapping gas, early gas and observed IMV timing subsets",
     }
     label_to_rfv_definition = {
         "Table 2": "multi-label canonical RFV prevalence",
+        "Table 3": "admission-level respiratory and injury RFVs, no respiratory RFV, and nonrespiratory clinical RFVs without respiratory",
     }
     default_rfv_definition = "multi-label grouped RFV prevalence unless noted"
     first_priority_labels = {"Figure S2", "Figure S3", "Figure S4", "Figure S5"}
@@ -5182,6 +5201,7 @@ def write_outputs_readme(
         "- Bicarbonate outputs use first_hco3 with source/QC provenance; same-specimen HCO3 requires a future cohort-stage rerun before manuscript claims.",
         "",
         "## Sensitivity Analyses Generated",
+        "- Table 3 and Presentation_Timing_Supplement.xlsx compare presenting concerns by early gas and observed IMV timing, with patient-cluster intervals and 30- and 60-minute timestamp windows.",
         "- First-admission sensitivity.",
         "- Timing-safeguard RFV comparison.",
         "- IMV timing relative to the qualifying gas, including Figure S10 and the aggregate sensitivity workbook.",
@@ -8611,6 +8631,308 @@ display(imv_timing_group_yield_export)
 display(imv_timing_grouped_prevalence_export)
 display(imv_timing_no_prior_sensitivity_export)
 
+```
+
+## Presentation timing and clinical interpretation
+
+These post-preprint analyses use the verified admission-level RFV sets and IMV timing fields. The <6 h group includes all early qualifying gases. Only the no-prior-IMV groups require a determinate IMV ordering.
+
+```{python}
+#| label: presentation-timing-functions
+PRESENTATION_POPULATIONS = {
+    "broad": "Broad EHR cohort",
+    "all_gas": "All gas-positive",
+    "early_gas": "Gas at 0 to <6 h",
+    "no_prior": "No prior observed IMV",
+    "early_no_prior": "Early gas, no prior\nobserved IMV",
+}
+PRESENTATION_OUTCOMES = (
+    ("Grouped RFV", "Respiratory"),
+    ("Grouped RFV", "Injuries & adverse effects"),
+    ("Interpretation", "No respiratory RFV"),
+    ("Interpretation", "Nonrespiratory clinical RFV without respiratory"),
+)
+
+
+def presentation_bootstrap(frame, masks, indicators, *, n_bootstrap, seed):
+    """Use the same draws of parent-cohort patients for every numerator and denominator."""
+    if n_bootstrap < 1 or not indicators.index.equals(frame.index):
+        raise ValueError("Invalid number of draws or misaligned RFV indicators.")
+    patient = _require_nonmissing_cluster_unit(frame, PREVALENCE_CI_CLUSTER_UNIT)
+    codes, patients = pd.factorize(patient, sort=True)
+    n_patients = len(patients)
+    values = np.column_stack((np.ones(len(frame)), indicators.to_numpy(dtype=float)))
+    grouped = np.zeros((n_patients, len(masks), values.shape[1]))
+    stats = {}
+    for j, (key, mask) in enumerate(masks.items()):
+        if not mask.index.equals(frame.index) or mask.isna().any():
+            raise ValueError(f"Invalid membership for {key}.")
+        keep = mask.to_numpy(dtype=bool)
+        np.add.at(grouped[:, j, :], codes[keep], values[keep])
+        counts = values[keep].sum(axis=0)
+        stats[key] = {
+            "admissions": int(counts[0]), "patients": int(patient[keep].nunique()),
+            "counts": counts[1:].astype(int),
+            "point": counts[1:] * 100 / counts[0] if counts[0] else np.full(indicators.shape[1], np.nan),
+            "draws": np.full((n_bootstrap, indicators.shape[1]), np.nan),
+        }
+
+    if n_patients:
+        rng = np.random.default_rng(seed)
+        flattened = grouped.reshape(n_patients, -1)
+        # Bounded batches share weights across groups without storing every patient draw.
+        for start in range(0, n_bootstrap, 32):
+            batch = min(32, n_bootstrap - start)
+            sampled = rng.integers(0, n_patients, size=(batch, n_patients))
+            sampled += np.arange(batch)[:, None] * n_patients
+            weights = np.bincount(sampled.ravel(), minlength=batch*n_patients).reshape(batch, n_patients)
+            totals = (weights @ flattened).reshape(batch, len(masks), values.shape[1])
+            for j, key in enumerate(masks):
+                numerators = totals[:, j, 1:]
+                denominator = totals[:, j, :1]
+                np.divide(100 * numerators, denominator, out=stats[key]["draws"][start:start+batch],
+                          where=denominator > 0)
+    return stats
+
+
+def presentation_interval(draws):
+    """Retain the existing 90% and 100-draw support thresholds for reported percentile CIs."""
+    valid = draws[np.isfinite(draws)]
+    n = len(valid)
+    if n < max(100, int(np.ceil(0.9 * len(draws)))):
+        return np.nan, np.nan, n
+    lo, hi = np.quantile(valid, [0.025, 0.975])
+    return float(lo), float(hi), n
+
+
+def presentation_estimate(stat, j, ref=None):
+    lo, hi, n_valid = presentation_interval(stat["draws"][:, j])
+    row = {
+        "admissions": stat["admissions"], "patients": stat["patients"], "n_positive": int(stat["counts"][j]),
+        "prevalence_percent": stat["point"][j], "prevalence_ci_lower": lo, "prevalence_ci_upper": hi,
+        "prevalence_valid_replicates": n_valid,
+    }
+    if ref is not None:
+        lo, hi, n_valid = presentation_interval(stat["draws"][:, j] - ref["draws"][:, j])
+        row.update(difference_pp=stat["point"][j] - ref["point"][j], difference_ci_lower=lo,
+                   difference_ci_upper=hi, difference_valid_replicates=n_valid)
+    return row
+
+
+def presentation_timestamps(gas):
+    """Describe exact observed gaps and possible disagreements among validated component source times."""
+    gas_time = gas["qualifying_pco2_time"]
+    gap = gas_time - gas["first_observed_imv_time"]
+    zero = pd.Timedelta(0)
+    half_hour = pd.Timedelta(minutes=30)
+    hour = pd.Timedelta(hours=1)
+    ordered_bins = [
+        ("less than -60", gap.lt(-hour)), ("-60 to less than -30", gap.ge(-hour) & gap.lt(-half_hour)),
+        ("-30 to less than 0", gap.ge(-half_hour) & gap.lt(zero)), ("exact tie", gap.eq(zero)),
+        ("greater than 0 to 30", gap.gt(zero) & gap.le(half_hour)),
+        ("greater than 30 to 60", gap.gt(half_hour) & gap.le(hour)),
+        ("greater than 60", gap.gt(hour)), ("no measured gap", gap.isna()),
+    ]
+    gaps = pd.DataFrame([{"gas_minus_imv_minutes": label, "admissions": int(mask.sum())}
+                         for label, mask in ordered_bins])
+    components = gas[["first_derived_imv_starttime", "first_intubation_procedure_time",
+                      "first_invasive_ventilation_procedure_time"]]
+    earlier = components.lt(gas_time, axis=0).any(axis=1)
+    ties = components.eq(gas_time, axis=0).any(axis=1)
+    later = components.gt(gas_time, axis=0).any(axis=1)
+    conflict = earlier.astype(int) + ties.astype(int) + later.astype(int)
+    source = pd.DataFrame({
+        "strict_stratum": gas["imv_qualifying_gas_order"], "timed_sources": components.notna().sum(axis=1),
+        "ordering_conflict": conflict.gt(1), "any_source_before_gas": earlier,
+        "any_source_tied_with_gas": ties, "any_source_after_gas": later,
+    })
+    source_keys = list(source)
+    source["respiratory"] = gas["semantic_group_set"].map(lambda s: "Respiratory" in s)
+    source["injury"] = gas["semantic_group_set"].map(lambda s: "Injuries & adverse effects" in s)
+    concordance = source.groupby(source_keys, as_index=False, dropna=False).agg(
+        admissions=("respiratory", "size"), respiratory_admissions=("respiratory", "sum"),
+        injuries_admissions=("injury", "sum"),
+    )
+    return gap, gaps, concordance
+
+
+def build_presentation_timing_outputs(frame, *, n_bootstrap=PREVALENCE_CI_BOOTSTRAP_REPLICATES,
+                                      seed=PREVALENCE_CI_BOOTSTRAP_SEED):
+    """Produce aggregate A/B tables from the same validated handoff as Figure S10."""
+    if frame["hadm_id"].isna().any() or frame["hadm_id"].duplicated().any():
+        raise ValueError("The presentation-timing extension requires one identified row per admission.")
+    broad = to_binary_flag(frame["any_hypercap_icd"]).eq(1) | to_binary_flag(frame["pco2_threshold_any"]).eq(1)
+    if not broad.all():
+        raise ValueError("Presentation timing received admissions outside the broad cohort.")
+    all_gas = to_binary_flag(frame["pco2_threshold_any"]).eq(1)
+    hours = pd.to_numeric(frame["dt_qualifying_hypercapnia_hours"], errors="raise")
+    early = all_gas & hours.ge(0) & hours.lt(6)
+    no_prior = coerce_nullable_boolean(frame["no_prior_observed_imv"], field_name="no_prior_observed_imv").eq(True).fillna(False)
+    strict = frame["imv_qualifying_gas_order"].astype("string")
+    if not no_prior.equals((all_gas & strict.isin(["no_observed_imv", "qualifying_gas_before_imv"])).astype("boolean")):
+        raise ValueError("The strict no-prior group disagrees with the verified IMV timing strata.")
+    canonical = frame["analytical_label_set"]
+    groups = frame["semantic_group_set"]
+    respiratory_code = "Symptom – Respiratory"
+    has_resp = canonical.map(lambda labels: respiratory_code in labels)
+    has_other_clinical = canonical.map(lambda labels: bool(labels - {respiratory_code, "Administrative", RFV_UNCODABLE_LABEL}))
+    has_admin = canonical.map(lambda labels: "Administrative" in labels)
+    states = pd.Series(np.select(
+        [has_resp & has_other_clinical, has_resp, has_other_clinical, has_admin],
+        ["respiratory_with_other_clinical", "respiratory_without_other_clinical",
+         "nonrespiratory_clinical_without_respiratory", "administrative_only"],
+        default="uncodable_or_empty"), index=frame.index)
+    all_states = [
+        "respiratory_without_other_clinical", "respiratory_with_other_clinical",
+        "nonrespiratory_clinical_without_respiratory", "administrative_only", "uncodable_or_empty",
+    ]
+    indicator_map = {("Canonical RFV", c): canonical.map(lambda labels: c in labels)
+                     for c in RFV_CANONICAL_LABELS}
+    indicator_map.update({("Grouped RFV", c): groups.map(lambda labels: c in labels) for c in RFV_GROUP_ORDER})
+    indicator_map[PRESENTATION_OUTCOMES[2]] = ~has_resp
+    indicator_map[PRESENTATION_OUTCOMES[3]] = ~has_resp & has_other_clinical
+    indicators = pd.DataFrame(indicator_map)
+    masks = {"broad": broad, "all_gas": all_gas, "early_gas": early,
+             "no_prior": no_prior, "early_no_prior": early & no_prior}
+
+    gas = frame.loc[all_gas]
+    gas_strict = strict.loc[all_gas]
+    if not gas_strict.isin(IMV_TIMING_STRATUM_KEYS).all():
+        raise ValueError("Gas-positive admissions must partition into the four strict IMV timing strata.")
+    gas_masks = {name: mask.loc[all_gas] for name, mask in masks.items() if name != "broad"}
+    gas_masks.update({key: gas_strict.eq(key) for key in IMV_TIMING_STRATUM_KEYS})
+    gap, gaps, concordance = presentation_timestamps(gas)
+    reclassification = []
+    for minutes in (0, 30, 60):
+        bounded = gas_strict.mask(
+            gas_strict.isin(["qualifying_gas_before_imv", "imv_before_qualifying_gas"])
+            & gap.abs().le(pd.Timedelta(minutes=minutes)), "timing_indeterminate")
+        transitions = pd.crosstab(gas_strict, bounded).reindex(
+            index=IMV_TIMING_STRATUM_KEYS, columns=IMV_TIMING_STRATUM_KEYS, fill_value=0)
+        for before in IMV_TIMING_STRATUM_KEYS:
+            for after in IMV_TIMING_STRATUM_KEYS:
+                reclassification.append({"window_minutes": minutes, "strict_stratum": before, "window_stratum": after,
+                                         "admissions": int(transitions.loc[before, after])})
+        if minutes:
+            eligible = bounded.isin(["no_observed_imv", "qualifying_gas_before_imv"])
+            gas_masks[f"no_prior_{minutes}"] = eligible
+            gas_masks[f"early_no_prior_{minutes}"] = eligible & gas_masks["early_gas"]
+
+    # Use the broad parent only for comparisons involving the broad population; all restrictions on
+    # gas-positive admissions share draws from the all-gas parent, including the existing nested comparison.
+    broad_stats = presentation_bootstrap(frame, {"broad": broad, "all_gas": all_gas}, indicators,
+                                         n_bootstrap=n_bootstrap, seed=seed)
+    gas_stats = presentation_bootstrap(gas, gas_masks, indicators.loc[all_gas], n_bootstrap=n_bootstrap, seed=seed)
+    population_rows, distribution, composition = [], [], []
+    for name, mask in masks.items():
+        parent = broad_stats if name in {"broad", "all_gas"} else gas_stats
+        reference = "broad" if name in {"broad", "all_gas"} else "all_gas"
+        stat, ref = parent[name], parent[reference]
+        for j, (representation, category) in enumerate(indicators.columns):
+            estimates = presentation_estimate(stat, j, ref if name != "broad" else None)
+            if name == "broad":
+                estimates.update(difference_pp=np.nan, difference_ci_lower=np.nan,
+                                 difference_ci_upper=np.nan, difference_valid_replicates=0)
+            base = {"population": name, "reference": reference, "category": category,
+                    "representation": representation, "retained_percent": 100 * stat["admissions"]/ref["admissions"] if ref["admissions"] else np.nan,
+                    "bootstrap_replicates": n_bootstrap, "bootstrap_seed": seed, **estimates}
+            if (representation, category) in PRESENTATION_OUTCOMES:
+                population_rows.append(base.copy())
+            if representation != "Interpretation":
+                distribution.append(base)
+        for state in all_states:
+            n = int((mask & states.eq(state)).sum())
+            composition.append({"population": name, "clinical_state": state, "admissions": n,
+                                "denominator": stat["admissions"], "percent": 100*n/stat["admissions"] if stat["admissions"] else np.nan})
+    direct = []
+    for label, left in (("gas_before_vs_imv_before", "qualifying_gas_before_imv"),
+                        ("no_prior_vs_imv_before", "no_prior")):
+        right = "imv_before_qualifying_gas"
+        for outcome in PRESENTATION_OUTCOMES[:2]:
+            j = indicators.columns.get_loc(outcome)
+            lhs, rhs = gas_stats[left], gas_stats[right]
+            diff = presentation_estimate(lhs, j, rhs)
+            other = presentation_estimate(rhs, j)
+            direct.append({
+                "contrast": label, "category": outcome[1], "left_population": left, "right_population": right,
+                **{f"left_{k}": v for k, v in diff.items() if not k.startswith("difference")},
+                **{f"right_{k}": v for k, v in other.items()},
+                **{k: v for k, v in diff.items() if k.startswith("difference")},
+                **{f"indeterminate_{k}": v for k, v in presentation_estimate(gas_stats["timing_indeterminate"], j).items()},
+                "bootstrap_replicates": n_bootstrap, "bootstrap_seed": seed,
+            })
+    windows = []
+    for minutes in (0, 30, 60):
+        for name in ("no_prior", "early_no_prior"):
+            stat = gas_stats[f"{name}_{minutes}"] if minutes else gas_stats[name]
+            for outcome in PRESENTATION_OUTCOMES:
+                j = indicators.columns.get_loc(outcome)
+                windows.append({"window_minutes": minutes, "population": name, "category": outcome[1],
+                                "reference": "strict ordering of the same population", **presentation_estimate(stat, j, gas_stats[name]),
+                                "bootstrap_replicates": n_bootstrap, "bootstrap_seed": seed})
+    notes = [
+        ("population", "Broad means ICD or qualifying gas. Receipt of an early gas requires 0 ≤ hours from the ED anchor <6. All gas and early gas include admissions with indeterminate IMV timing."),
+        ("timing", "No prior observed IMV includes no observed IMV and gas strictly before observed IMV. ICU documentation can lag true onset. No causal attribution is made."),
+        ("clinical RFVs", "Every codable RFV except Administrative counts as clinical. Respiratory with other clinical labels is mixed. Administrative alongside a clinical label remains clinical. Empty and uncodable-only stay in the primary denominator."),
+        ("reference", "All gas minus broad uses broad-parent draws. Each restricted population minus all gas and both direct contrasts use all-gas-parent draws. Differences compare admission-level populations, in signed percentage points."),
+        ("resampling", f"{n_bootstrap} paired patient-cluster draws with replacement, seed {seed}. Each draw counts all admissions with patient multiplicity. Percentile 95% CIs require at least 100 valid draws and at least 90% of draws."),
+        ("time windows", "Gap is qualifying gas minus earliest reliable IMV time. Nonzero strict before/after gaps at absolute distance ≤30 or ≤60 minutes become indeterminate. Existing ties, untimed cases and no observed IMV retain their original status."),
+        ("source concordance", "Source times are the first reliable derived episode, intubation procedure and invasive-ventilation procedure. A conflict means the available timestamps yield different signs relative to the gas, including ties. The strict analysis uses the earliest reliable timestamp."),
+    ]
+    return {
+        "Population_Estimates": pd.DataFrame(population_rows), "RFV_Distribution": pd.DataFrame(distribution),
+        "Clinical_Composition": pd.DataFrame(composition), "Direct_Contrasts": pd.DataFrame(direct),
+        "Window_Estimates": pd.DataFrame(windows), "Window_Reclassification": pd.DataFrame(reclassification),
+        "Signed_Gaps": gaps, "Source_Concordance": concordance, "Definitions": pd.DataFrame(notes, columns=["item", "definition"]),
+    }
+
+
+def make_presentation_table(estimates):
+    """Build the compact display directly from the unrounded aggregate source rows."""
+    def interval(row, point, lower, upper):
+        if pd.isna(row[point]):
+            return "—"
+        value = f"{row[point]:.1f}"
+        if pd.isna(row[lower]):
+            return value + "\n(CI unavailable)"
+        return value + f"\n({row[lower]:.1f}, {row[upper]:.1f})"
+
+    rows = []
+    for population, label in PRESENTATION_POPULATIONS.items():
+        outcomes = estimates.loc[estimates.population.eq(population)].set_index("category")
+        resp, injury, no_resp, clinical = [outcomes.loc[c] for _, c in PRESENTATION_OUTCOMES]
+        reference = "Broad" if resp.reference == "broad" else "All gas"
+        rows.append({
+            "Population": label,
+            "Admissions\n(patients)": f"{resp.admissions:,}\n({resp.patients:,})",
+            "Reference\n(% retained)": f"{reference}\n({resp.retained_percent:.1f}%)",
+            "Respiratory %\n(95% CI)": interval(resp, "prevalence_percent", "prevalence_ci_lower", "prevalence_ci_upper"),
+            "Respiratory Δ, pp\n(95% CI)": interval(resp, "difference_pp", "difference_ci_lower", "difference_ci_upper"),
+            "Injuries/adverse %\n(95% CI)": interval(injury, "prevalence_percent", "prevalence_ci_lower", "prevalence_ci_upper"),
+            "Injuries Δ, pp\n(95% CI)": interval(injury, "difference_pp", "difference_ci_lower", "difference_ci_upper"),
+            "No respiratory %\n(95% CI)": interval(no_resp, "prevalence_percent", "prevalence_ci_lower", "prevalence_ci_upper"),
+            "Clinical nonresp. only %\n(95% CI)": interval(clinical, "prevalence_percent", "prevalence_ci_lower", "prevalence_ci_upper"),
+        })
+    return pd.DataFrame(rows)
+```
+
+```{python}
+#| label: presentation-timing-exports
+presentation_outputs = build_presentation_timing_outputs(analytic_df)
+presentation_estimates = presentation_outputs.pop("Population_Estimates")
+presentation_table = make_presentation_table(presentation_estimates)
+table_3_path = write_excel_export(
+    "table_3_xlsx", {"Table_3": presentation_table, "Population_Estimates": presentation_estimates},
+    builder="build_presentation_timing_outputs",
+)
+format_table1_excel(table_3_path)
+write_pdf_table_export(
+    "table_3_pdf", presentation_table, title="Table 3. Presenting concerns by qualifying gas and observed IMV timing",
+    builder="make_presentation_table", font_size=7, scale_x=1.0, scale_y=1.8,
+)
+presentation_supplement_path = write_excel_export(
+    "presentation_timing_supplement", presentation_outputs, builder="build_presentation_timing_outputs",
+)
 ```
 
 ## Prevalence figures and sensitivity tables

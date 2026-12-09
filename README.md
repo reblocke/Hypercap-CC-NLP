@@ -180,6 +180,13 @@ output, not a fifth core stage. The `quarto-reyan-figures` compatibility alias
 renders the analysis notebook and checks its PDF plus representative figure
 files. See [SPEC](docs/SPEC.md) for their input/output contracts.
 
+For the post-preprint presentation analysis, stage the hash-verified cohort and direct validation handoffs, cohort QA and classifier methods workbook as described in [the pipeline contract](docs/SPEC.md#post-preprint-submission-analysis). In the isolated checkout, set `RATER_CLASSIFIER_RESULTS_DATE` to the sealed classifier date and run the two downstream stages at a new results date. The dated rater workbook supplies the validation appendix.
+
+```bash
+RATER_BENCHMARK_SOURCE=annotation_direct RATER_CLASSIFIER_RESULTS_DATE=2026-12-09 make quarto-rater RESULTS_DATE="$RESULTS_DATE"
+make quarto-analysis RESULTS_DATE="$RESULTS_DATE"
+```
+
 For an analysis-only parity run, use an isolated checkout and a new, unused
 results date. Stage the sealed classified workbook with its matching cohort
 source sidecar, producer manifests, requisite cohort QA and both upstream

@@ -41,7 +41,7 @@ Generated outputs are local/private by default:
 
 - stage PDFs: `Results/YYYY-MM-DD/MIMICIV_hypercap_EXT_cohort.pdf`, `Hypercap CC NLP Classifier.pdf`, `Rater Agreement Analysis.pdf`, and `Hypercap CC NLP Analysis.pdf`
 - chart-review render: `Results/YYYY-MM-DD/Chart Review Sample Calc.html` plus its HTML bundle
-- manuscript assets: `Figure 1.pdf`, `Figure 2-4.pdf/.xlsx`, `Table 1-2.xlsx`, supplement figures `Figure S1-S10.pdf/.png`, and selected `Figure S*.xlsx` workbooks as produced by the analysis notebook
+- manuscript assets: `Figure 1.pdf`, `Figure 2-4.pdf/.xlsx`, `Table 1-3.xlsx`, supplement figures `Figure S1-S10.pdf/.png`, and selected `Figure S*.xlsx` workbooks as produced by the analysis notebook
 - submission bundle: `Results/YYYY-MM-DD/submission_assets/`
 - run-level output manifest and reviewer README: `Results/YYYY-MM-DD/submission_manifest.xlsx`, `submission_manifest.csv`, and `OUTPUTS_README.md`
 - aggregate analysis workbooks for first admissions, early qualifying gas, gas source, administrative-only exclusion, exact full-stay stricter PCO2 thresholds, observed IMV timing, and separate pH/bicarbonate source availability; see the [manuscript mapping](MANUSCRIPT_MAPPING.md)
@@ -93,6 +93,7 @@ These environment variables change the contract-relevant execution surface:
 | `CLASSIFIER_ANNOTATION_CC_COLUMN` | Overrides chief-complaint column detection for direct annotation scoring |
 | `RATER_NLP_INPUT_FILENAME` | Overrides the rater stage NLP-workbook handoff input |
 | `RATER_ANNOTATION_PATH` | Overrides the annotation workbook used by the rater stage |
+| `RATER_CLASSIFIER_RESULTS_DATE` | Classifier evidence date for an authorized downstream replay. Defaults to the rater output date. Record the original receipt and its SHA-256 in the rater manifest. |
 | `RATER_BENCHMARK_SOURCE` | Selects NLP validation denominator: `auto`, `annotation_direct`, or `cohort_overlap` |
 | `RATER_ANNOTATION_BENCHMARK_NLP_FILENAME` | Overrides the direct annotation NLP workbook consumed by the rater stage |
 | `RATER_ANNOTATION_VISIT_CANDIDATE_SCORES_FILENAME` | Overrides the direct annotation visit-candidate sidecar consumed by the rater stage |
@@ -337,6 +338,14 @@ not transfer these ignored files. Verify source/destination SHA-256 equality.
 The receiving machine can run downstream stages from these inputs, but the run
 is not an end-to-end render on one machine and must retain both input checksums
 and their producing-stage provenance.
+
+### Post-preprint submission analysis
+
+For a downstream replay, verify the sealed cohort, classified handoff, IMV sidecar, adjudicated source, direct scored workbook, classifier candidate-score files and classifier methods workbook. Preserve the original classifier receipt under its producer date. Place the verified classifier methods workbook in the new results directory and run `quarto-rater` with `RATER_BENCHMARK_SOURCE=annotation_direct`, then `quarto-analysis`. Record both producer identities in the dated private acceptance receipt.
+
+Table 3 reports broad, gas-positive, early gas, no prior observed IMV, and their early/no-prior intersection. Early means an elapsed interval from zero to strictly less than six hours. Indeterminate IMV order is eligible when only early gas is required. Record admissions, patients, retention, RFV prevalence and signed percentage-point differences. Use patient-cluster draws shared across the compared groups. The first comparison uses the broad parent and the gas restrictions use the gas-positive parent. Include valid draw counts. The private run's aggregate supplement covers the canonical and grouped RFVs, clinical composition, direct timing contrasts, signed near-ties, source discordance and the inclusive 30- and 60-minute ambiguity windows. Source disagreement is assessed across available documented source times.
+
+The validation appendix reports paired NLP minus human prevalence for the five leading categories and the distinct manuscript grouping. Collapse multiple labels within each patient-admission before counting the composite. Sampled patients have equal weights. The rater stage computes the discrepancy, its paired patient interval, sensitivity and specificity. The target of this estimate is the validation sampling frame.
 
 ## Stage-Owned Invariants
 

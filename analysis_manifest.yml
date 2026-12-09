@@ -1,4 +1,4 @@
-analysis_version: "2026-12-scientific-corrections"
+analysis_version: "2026-12-post-preprint-extensions"
 unit_of_analysis: "hospital admission linked to ED presentation"
 rfv_taxonomy:
   category_system: "current package NHAMCS RFV categories"
@@ -49,6 +49,25 @@ validation:
   population: "Independent adjudicated sample, one-to-one by verified private admission ID"
   per_category_f1: "2TP / (2TP + FP + FN), undefined only when both supports are zero"
   bootstrap: {unit: "visit", draws: 2000, seed: 20260607}
+  prevalence_discrepancy:
+    comparison: "NLP minus adjudicated prevalence in the independent annotation sample"
+    canonical_categories: [respiratory, administrative, digestive, injuries_adverse_effects, nervous]
+    grouped_composite: "Other grouped RFV categories"
+    sampling_design: "Uniform sample without replacement of patients, one earliest eligible admission per patient in the historical frame"
+    bootstrap: {unit: "patient", draws: 2000, seed: 20260607}
+    full_cohort_correction: "Unsupported transport from historical first admissions to the corrected admission cohort"
+post_preprint_presentation:
+  populations: [broad, all_gas, early_gas, no_prior, early_no_prior]
+  early_window: "0 <= hours from ED anchor to first qualifying gas < 6"
+  early_gas_with_indeterminate_imv: "Included in early gas, excluded from no-prior subsets"
+  reference: "Compare all gas to broad and each gas restriction to all gas"
+  clinical_rfv: "Any codable nonadministrative RFV, including treatment, screening and prevention"
+  nonrespiratory_clinical: "At least one clinical RFV and no respiratory RFV across all five slots"
+  direct_contrasts:
+    - "Gas before observed IMV minus observed IMV before gas"
+    - "No prior observed IMV minus observed IMV before gas"
+  symmetric_imv_ambiguity_minutes: [30, 60]
+  bootstrap: {unit: "patient", draws: 2000, seed: 20260607, interval: "paired percentile 95%"}
 models:
   new_regression_models: false
   new_prediction_models: false
