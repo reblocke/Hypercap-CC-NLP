@@ -1,5 +1,9 @@
 # Decisions
 
+## 2026-12-08 — Scientific corrections after refactor parity
+
+The approved corrections retain the admission cohort, primary gas rule and classifier decision rules. ICU pH comes from verified typed items. Exact full-stay threshold flags replace first-value approximations. Descriptive IMV includes verified untimed evidence while temporal order requires a reliable observation time. The active ICD-9 dictionary explicitly identifies continuous invasive ventilation for 96.70–72. The ICD-10 ventilation-duration titles do not specify airway route. They and airway-placement-only codes remain billing comparators. The independent adjudicated benchmark uses private admission keys and count-based class F1. Historical numeric claims remain bound to the August producer.
+
 ## 2026-08-25 - GitHub review requires sealed capture and untimed provenance
 
 Status: accepted

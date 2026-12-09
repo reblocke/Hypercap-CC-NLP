@@ -44,7 +44,7 @@ Generated outputs are local/private by default:
 - manuscript assets: `Figure 1.pdf`, `Figure 2-4.pdf/.xlsx`, `Table 1-2.xlsx`, supplement figures `Figure S1-S10.pdf/.png`, and selected `Figure S*.xlsx` workbooks as produced by the analysis notebook
 - submission bundle: `Results/YYYY-MM-DD/submission_assets/`
 - run-level output manifest and reviewer README: `Results/YYYY-MM-DD/submission_manifest.xlsx`, `submission_manifest.csv`, and `OUTPUTS_README.md`
-- aggregate analysis workbooks for first admissions, early qualifying gas, gas source, administrative-only exclusion, the provisional stricter PCO2 thresholds, observed IMV timing, and separate pH/bicarbonate source availability; see the [manuscript mapping](MANUSCRIPT_MAPPING.md)
+- aggregate analysis workbooks for first admissions, early qualifying gas, gas source, administrative-only exclusion, exact full-stay stricter PCO2 thresholds, observed IMV timing, and separate pH/bicarbonate source availability; see the [manuscript mapping](MANUSCRIPT_MAPPING.md)
 - Supplementary Appendix 1 uses `Appendix_1_Classifier.xlsx` and `Appendix_1_Validation.xlsx` in the bundle
 - IMV timing sensitivity assets: `Figure S10.pdf`, `Figure S10.xlsx`, and `imv_timing_manuscript_summary.md`
 - cohort-stage IMV timing QA: `artifacts/qa/cohort/imv_qualifying_gas_timing_audit.csv`
@@ -162,7 +162,9 @@ IMV caused hypercapnia.
   Intubation and Invasive Ventilation times. Before extraction, both IDs must be
   present in the active ICU `d_items` table and their normalized labels must be
   exactly `intubation` and `invasive ventilation`; otherwise the stage fails.
-  `starttime` is minimized by admission for each item.
+  `starttime` is minimized across ICU stays by admission for each item.
+  Paused, stopped and finished deliveries are eligible. An unverified status stops extraction.
+  ICU documentation may begin after transfer or ED intubation. The derived source distinguishes tracheostomy from invasive ventilation. [MIMIC procedure events](https://mimic.mit.edu/docs/iv/modules/icu/procedureevents.html) · [Ventilation concept](https://github.com/MIT-LCP/mimic-code/blob/main/mimic-iv/concepts/treatment/ventilation.sql)
 - `first_imv_time`, `imv_chart_flag`, and the combined legacy `imv_flag` remain
   QA-only. They do not define the new temporal subgroup.
 
@@ -195,7 +197,7 @@ The primary new sensitivity cohort, `gas_positive_no_prior_observed_imv`, is the
 union of `no_observed_imv` and `qualifying_gas_before_imv`; indeterminate rows
 are excluded.
 
-The cohort keeps its untimed-official-source evidence flag only in memory and
+The cohort keeps its untimed-source evidence flag only in memory and
 asserts it before export. Every optional row-level archive export must pass
 through the same nonmutating sanitizer that drops this internal field and
 asserts its absence; no archive path may write the in-memory frame directly.
@@ -205,6 +207,8 @@ checkable untimed-source evidence, the cohort also writes the required private
 under `prior runs/`. The sidecar is restricted admission-level data, not an
 aggregate QA or submission artifact. It must never enter `Results/`,
 `submission_assets/`, release assets, or git.
+
+The version 2 sidecar includes verified ICU source records without onset and ICD-9 procedures 96.70–72 with explicit invasive ventilation titles when no timed source is present. Admission-level billing codes carry no onset time. Airway insertion and route-unspecified ICD-10 ventilation codes are audited separately. Table 1 and IMV group characteristics use `documented_imv` across all admissions in each group. Its negative value means no reliable observed evidence. Legacy NIV and any-ventilation rows lack separately validated measures.
 
 The sidecar records source-derived untimed-evidence membership before the
 internal flag is dropped, never membership inferred from the supplied temporal
@@ -348,7 +352,8 @@ Current cohort-stage invariants:
   `qualifying_pco2_time`; it does not alter cohort enrollment or establish a
   causal effect of ventilation.
 - The sensitivity cohorts are descriptive. The early qualifying-gas comparisons use <6 h and ≤24 h. Table 1 retains descriptive outcomes. The submission workflow excludes the candidate phenotype catalogue, joint pH/bicarbonate states, legacy post-ventilation-only exclusion, ventilation regressions and separate clinical outcome plots.
-- Qualifying-gas pH pairing, the legacy Table 1 IMV flag, stricter PCO2 results and category-specific F1 remain pending review in Ticket 02. See the [manuscript mapping](MANUSCRIPT_MAPPING.md#results-pending-scientific-correction).
+- The qualifying-gas SQL pairs LAB pH by specimen and ICU pH by admission, stay and validated typed item. It retains the nearest unique observation within ±10 elapsed minutes and the 6.3–7.8 plausibility range. Equally close, distinct panels remain missing. Source-specific full-stay threshold flags are nested within primary gas eligibility and are available for gas and ICD-or-gas sensitivities.
+- Direct validation verifies the dated classifier receipt, source and scored workbook bytes, scoring sidecars, and a complete admission-key match in reference order. Category F1 uses 2TP/(2TP+FP+FN). Both-absent categories and undefined bootstrap draws remain missing. The classifier uses the cached immutable model/tokenizer revision identified in its configuration and verifies its component hashes before loading. See the [manuscript mapping](MANUSCRIPT_MAPPING.md#scientific-corrections).
 - Frozen submission pH bands are `<7.20`, `7.20-7.24`, `7.25-7.29`, `7.30-7.34`, `7.35-7.44`, and `>=7.45`.
 - Frozen submission bicarbonate bands are `<22`, `22-27`, `28-33`, and `>=34`.
 - POC itemid QC telemetry does not itself gate cohort enrollment logic.

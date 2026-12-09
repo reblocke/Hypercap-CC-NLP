@@ -31,7 +31,7 @@ This stage generates the manuscript exhibits and their source workbooks from the
 
 ## Outputs and checks
 
-The analysis produces Tables 1–2, Figures 1–4 and S1–S10, the timing and other sensitivity workbooks, and the aggregate submission bundle. Private RFV diagnostics and the cohort source-provenance checks remain available for verification. The early qualifying-gas windows are <6 hours and ≤24 hours. The historical stricter PCO2 estimates remain pending correction in Ticket 02.
+The analysis produces Tables 1–2, Figures 1–4 and S1–S10, the timing and other sensitivity workbooks, and the aggregate submission bundle. Private RFV diagnostics and the cohort source-provenance checks remain available for verification. The early qualifying-gas windows are <6 hours and ≤24 hours. Stricter PCO2 thresholds use all eligible gases through discharge.
 
 ## Environment Gate
 
@@ -2015,8 +2015,8 @@ def build_imv_timing_group_characteristics(gas_df: pd.DataFrame) -> pd.DataFrame
         mortality_n, mortality_denominator, mortality_pct = _binary_count_denominator_pct(
             subset["death_in_hosp"]
         )
-        legacy_imv_n, legacy_imv_denominator, legacy_imv_pct = _binary_count_denominator_pct(
-            subset["imv_flag"]
+        documented_imv_n, documented_imv_denominator, documented_imv_pct = _binary_count_denominator_pct(
+            subset["documented_imv"]
         )
         abg_n = int(to_binary_flag(subset["abg_hypercap_threshold"]).sum())
         vbg_n = int(to_binary_flag(subset["vbg_hypercap_threshold"]).sum())
@@ -2041,9 +2041,9 @@ def build_imv_timing_group_characteristics(gas_df: pd.DataFrame) -> pd.DataFrame
                 "in_hospital_mortality_n": mortality_n,
                 "in_hospital_mortality_denominator": mortality_denominator,
                 "in_hospital_mortality_percent": mortality_pct,
-                "legacy_manuscript_imv_n": legacy_imv_n,
-                "legacy_manuscript_imv_denominator": legacy_imv_denominator,
-                "legacy_manuscript_imv_percent": legacy_imv_pct,
+                "documented_imv_n": documented_imv_n,
+                "documented_imv_denominator": documented_imv_denominator,
+                "documented_imv_percent": documented_imv_pct,
             }
         )
     return pd.DataFrame(rows)
@@ -2365,7 +2365,9 @@ def build_imv_timing_definitions() -> pd.DataFrame:
         ("Analysis population", "Gas-positive admissions with pco2_threshold_any = 1; ICD-only admissions are not included in the timing subgroup analysis."),
         ("Gas anchor", "qualifying_pco2_time, the earliest blood gas that qualified the admission for the hypercapnia cohort."),
         ("First observed IMV time", "Minimum of first_intubation_procedure_time, first_invasive_ventilation_procedure_time, and first_derived_imv_starttime."),
-        ("No observed IMV", "No robust IMV timestamp was observed and no legacy-only IMV signal forced timing to remain indeterminate."),
+        ("Documented IMV", "Reliable ICU timestamp or verified untimed source membership, including explicitly invasive ICD-9 procedure codes. Negative means no reliable documentation in these sources. The denominator includes every admission in the group."),
+        ("Coverage", "ICU records can begin after ED intubation or transfer. The derived concept categorizes tracheostomy separately. Earliest observed time spans linked ICU stays and cannot establish clinical onset."),
+        ("No observed IMV", "No timed or verified untimed IMV evidence and no legacy-only signal."),
         ("Qualifying gas before IMV", "qualifying_pco2_time is strictly earlier than first_observed_imv_time."),
         ("IMV before qualifying gas", "first_observed_imv_time is strictly earlier than qualifying_pco2_time; also described neutrally as post-IMV-ascertained hypercapnia."),
         ("Timing indeterminate", "Exact timestamp tie, missing qualifying-gas time, robust IMV evidence without a reliable timestamp, or legacy-only IMV evidence."),
@@ -2987,7 +2989,7 @@ IMV_TIMING_TIMESTAMP_COLS = (
     "first_observed_imv_time",
 )
 IMV_SOURCE_PROVENANCE_FILENAME = "MIMICIV IMV source provenance.json"
-IMV_SOURCE_PROVENANCE_SCHEMA_VERSION = 1
+IMV_SOURCE_PROVENANCE_SCHEMA_VERSION = 2
 IMV_SOURCE_PROJECTION_COLUMNS = (
     "subject_id",
     "hadm_id",
@@ -4650,7 +4652,7 @@ SUBMISSION_OPTIONAL_UPSTREAM_FILENAMES = frozenset({
 })
 SUBMISSION_SHEETS = {
     "Sensitivity_Analysis_Suite.xlsx": (
-        "Denominator_Audit", "Gas_Source", "Administrative_Exclusion",
+        "Denominator_Audit", "Gas_Source", "Administrative_Exclusion", "PCO2_Thresholds", "Analytic_Cohort_Thresholds",
         "First_Admission_Grouped", "First_Admission_Counts", "Timing_Denominators",
     ),
     "NLP_Classifier_Supplement_Tables.xlsx": (
@@ -4812,8 +4814,7 @@ def build_submission_asset_allowlist() -> list[dict[str, object]]:
             main_or_supplement="supplement", title=title, intended_caption=(
                 "Classifier configuration, category definitions and normalization resources."
                 if producer == "classifier" else
-                "Adjudicated benchmark denominators, agreement and class-specific results. "
-                "Class-specific F1 values await correction in Ticket 02."
+                "Adjudicated benchmark denominators, agreement, class-specific F1 and defined bootstrap draws."
             ),
             source_data_file=filename, asset_type="methods_tables", conversion="selected_sheets",
             required_asset=False, producer_stage=producer,
@@ -5184,7 +5185,7 @@ def write_outputs_readme(
         "- First-admission sensitivity.",
         "- Timing-safeguard RFV comparison.",
         "- IMV timing relative to the qualifying gas, including Figure S10 and the aggregate sensitivity workbook.",
-        "- Gas source, exclusion of any qualifying unknown-source gas, administrative-only exclusion, and provisional stricter PCO2 threshold results.",
+        "- Gas source, exclusion of any qualifying unknown-source gas, administrative-only exclusion, and exact full-stay stricter PCO2 threshold results.",
         "- First-priority RFV sensitivity figures.",
         "",
         "## Manifest",
@@ -5201,11 +5202,6 @@ def write_outputs_readme(
         )
     lines.extend(
         [
-            "",
-            "## Results awaiting Ticket 02",
-            "- The ICU pH pairing used for Figure 4 and related pH results, the legacy IMV measure in Table 1,",
-            "  stricter PCO2 thresholds and class-specific benchmark F1 retain their August definitions and values.",
-            "  Review those results after correction before using them for submission.",
             "",
             "## Known Limitations",
             "- These outputs describe admission-level EHR evidence patterns and do not adjudicate causal attribution.",
@@ -5721,67 +5717,17 @@ def build_administrative_exclusion_sensitivity(df: pd.DataFrame) -> pd.DataFrame
     return out
 
 
-def _any_numeric_candidate_ge(
-    df: pd.DataFrame,
-    candidates: list[str],
-    threshold: float,
-) -> pd.Series:
-    """Return True when any available numeric candidate column is at least threshold."""
-
-    if np.isinf(threshold):
-        return pd.Series(False, index=df.index)
-    mask = pd.Series(False, index=df.index)
-    for column in candidates:
-        if column in df.columns:
-            mask = mask | pd.to_numeric(df[column], errors="coerce").ge(threshold).fillna(False)
-    return mask
-
-
 def source_specific_pco2_threshold_mask(
-    df: pd.DataFrame,
-    *,
-    abg_threshold: float,
-    vbg_threshold: float,
-    unknown_threshold: float,
+    df: pd.DataFrame, *, abg_threshold: float, vbg_threshold: float, unknown_threshold: float
 ) -> pd.Series:
-    """Evaluate stricter PCO2 thresholds using source-specific gas evidence."""
-
-    selected_source = maybe_series(df, ["qualifying_site_group"]).astype("string").fillna("UNKNOWN")
-    selected_pco2 = maybe_numeric(df, ["qualifying_pco2_mmhg"])
-    abg_pass = _any_numeric_candidate_ge(
-        df,
-        [
-            "first_abg_hypercap_pco2_mmhg",
-            "lab_abg_paco2",
-            "poc_abg_paco2",
-            "first_abg_pco2",
-        ],
-        abg_threshold,
-    )
-    vbg_pass = _any_numeric_candidate_ge(
-        df,
-        [
-            "first_vbg_hypercap_pco2_mmhg",
-            "lab_vbg_paco2",
-            "poc_vbg_paco2",
-            "first_vbg_pco2",
-        ],
-        vbg_threshold,
-    )
-    unknown_pass = _any_numeric_candidate_ge(
-        df,
-        [
-            "first_other_hypercap_pco2_mmhg",
-            "first_other_pco2",
-        ],
-        unknown_threshold,
-    )
-    abg_pass = abg_pass | (selected_source.eq("ABG") & selected_pco2.ge(abg_threshold).fillna(False))
-    vbg_pass = vbg_pass | (selected_source.eq("VBG") & selected_pco2.ge(vbg_threshold).fillna(False))
-    unknown_pass = unknown_pass | (
-        selected_source.eq("UNKNOWN") & selected_pco2.ge(unknown_threshold).fillna(False)
-    )
-    return abg_pass | vbg_pass | unknown_pass
+    """Read exact full-stay flags from a completed qualifying-gas extraction."""
+    flags = df[["pco2_threshold_any", "pco2_threshold_50_55", "pco2_threshold_55_60"]]
+    if not flags.isin([0, 1]).all().all():
+        raise ValueError("Primary and stricter gas flags must be complete and binary.")
+    if ((flags.iloc[:, 2] > flags.iloc[:, 1]) | (flags.iloc[:, 1] > flags.iloc[:, 0])).any():
+        raise ValueError("Full-stay source-specific gas threshold flags are not nested.")
+    threshold_columns = {(50, 55, 55): "pco2_threshold_50_55", (55, 60, 60): "pco2_threshold_55_60"}
+    return flags[threshold_columns[(abg_threshold, vbg_threshold, unknown_threshold)]].eq(1)
 
 
 def build_pco2_threshold_sensitivity_summary(df: pd.DataFrame) -> pd.DataFrame:
@@ -5818,7 +5764,7 @@ def build_pco2_threshold_sensitivity_summary(df: pd.DataFrame) -> pd.DataFrame:
                 "vbg_threshold_mmhg": vbg_threshold,
                 "unknown_threshold_mmhg": "excluded" if np.isinf(unknown_threshold) else unknown_threshold,
                 "pco2_evidence_rule": (
-                    "source-specific exported PCO2 evidence"
+                    "Any eligible source-specific gas through discharge"
                     if label not in {"Primary thresholds", "Exclude any UNKNOWN-source gas evidence"}
                     else "primary gas flag or explicit UNKNOWN-source exclusion"
                 ),
@@ -5865,7 +5811,7 @@ def build_analytic_cohort_threshold_sensitivity_summary(df: pd.DataFrame) -> pd.
                 "vbg_threshold_mmhg": vbg_threshold,
                 "unknown_threshold_mmhg": "excluded" if np.isinf(unknown_threshold) else unknown_threshold,
                 "pco2_evidence_rule": (
-                    "source-specific exported PCO2 evidence"
+                    "Any eligible source-specific gas through discharge"
                     if label not in {"Primary thresholds", "Exclude any UNKNOWN-source gas evidence"}
                     else "primary ICD-or-gas flag or explicit UNKNOWN-source exclusion"
                 ),
@@ -6261,6 +6207,11 @@ for column in ("first_observed_imv_source", "imv_qualifying_gas_order"):
 imv_timing_contract = validate_imv_timing_analysis_contract(
     analytic_df, source_provenance=imv_source_provenance
 )
+# Source membership is captured before classifying order and verified against this handoff.
+analytic_df["documented_imv"] = (
+    analytic_df["robust_imv_observed"].eq(1)
+    | validate_imv_source_provenance(analytic_df, imv_source_provenance)
+).astype(int)
 analytic_df["qualifying_pco2_mmhg"] = maybe_numeric(
     analytic_df,
     ["qualifying_pco2_mmhg", "first_pco2", "max_pco2_0_24h"],
@@ -6279,8 +6230,6 @@ analytic_df["AgeGroup"] = np.select(
     default="Unknown",
 )
 analytic_df["time_to_gas_hrs"] = hours_between(analytic_df["qualifying_pco2_time"], analytic_df["ed_anchor_time"])
-analytic_df["time_to_imv_hrs"] = hours_between(analytic_df["first_imv_time"], analytic_df["ed_anchor_time"])
-analytic_df["time_to_niv_hrs"] = hours_between(analytic_df["first_niv_time"], analytic_df["ed_anchor_time"])
 analytic_df["ph_severity"] = derive_ph_severity(analytic_df)
 analytic_df["timing_group"] = classify_timing_group(analytic_df)
 
@@ -7171,9 +7120,7 @@ table1_comorbidity_rows = [
 table1_outcome_rows = [
     table1_row("Hospital length of stay, days", "hosp_los_days", TABLE1_SUMMARY_MEDIAN_IQR),
     table1_row("ICU length of stay, days", "icu_los_days", TABLE1_SUMMARY_MEDIAN_IQR),
-    table1_row("Invasive mechanical ventilation", "imv_flag", TABLE1_SUMMARY_COUNT_PCT),
-    table1_row("Non-invasive ventilation", "niv_flag", TABLE1_SUMMARY_COUNT_PCT),
-    table1_row("Any mechanical ventilation", "any_vent_flag", TABLE1_SUMMARY_COUNT_PCT),
+    table1_row("Documented invasive mechanical ventilation", "documented_imv", TABLE1_SUMMARY_COUNT_PCT),
     table1_row("In-hospital death", "death_in_hosp", TABLE1_SUMMARY_COUNT_PCT),
 ]
 
@@ -7547,8 +7494,6 @@ all_time_membership = rfv_group_membership_long.merge(
         [
             "encounter_id",
             "time_to_gas_hrs",
-            "time_to_niv_hrs",
-            "time_to_imv_hrs",
             "time_to_gas_timing_status",
         ]
     ],
@@ -7631,24 +7576,6 @@ time_to_gas_workbook["median_q1_q3_hours_label"] = time_to_gas_workbook.apply(
     lambda row: f"{row['median']:.1f} [{row['q1']:.1f}-{row['q3']:.1f}] h",
     axis=1,
 )
-time_to_gas_workbook["time_to_niv_median_iqr"] = [
-    format_median_iqr(
-        plot_time_membership.loc[
-            plot_time_membership["category"].eq(category),
-            "time_to_niv_hrs",
-        ]
-    )
-    for category in time_order
-]
-time_to_gas_workbook["time_to_imv_median_iqr"] = [
-    format_median_iqr(
-        plot_time_membership.loc[
-            plot_time_membership["category"].eq(category),
-            "time_to_imv_hrs",
-        ]
-    )
-    for category in time_order
-]
 time_to_gas_workbook = time_to_gas_workbook[
     [
         "grouped_presenting_concern_category",
@@ -7660,8 +7587,6 @@ time_to_gas_workbook = time_to_gas_workbook[
         "q1",
         "q3",
         "median_q1_q3_hours_label",
-        "time_to_niv_median_iqr",
-        "time_to_imv_median_iqr",
     ]
 ]
 time_to_gas_missingness = pd.DataFrame(
@@ -8511,7 +8436,7 @@ for frame, columns in (
             "age_q1_years",
             "age_q3_years",
             "in_hospital_mortality_percent",
-            "legacy_manuscript_imv_percent",
+            "documented_imv_percent",
         ],
     ),
     (
@@ -8733,18 +8658,15 @@ figure4_required_ph_labels = [
 ]
 if ph_severity_order != figure4_required_ph_labels:
     raise AssertionError("Figure 4 pH severity strata labels no longer match the prespecified Methods thresholds.")
-figure4_expected_ph_group_sizes = {
-    "Normal/compensated (pH ≥7.35)": 4232,
-    "Mild (7.30–7.34)": 2595,
-    "Moderate (7.25–7.29)": 1677,
-    "Severe (pH <7.25)": 2113,
-}
-for ph_stratum, expected_n in figure4_expected_ph_group_sizes.items():
-    observed_n = ph_group_sizes.get(ph_stratum)
-    if observed_n != expected_n:
-        raise AssertionError(
-            f"Figure 4 {ph_stratum} denominator drifted: observed {observed_n}; expected {expected_n}."
-        )
+# Independently tabulate the prespecified bands on the final gas-positive admissions.
+paired_ph = pd.to_numeric(biochemical_df["qualifying_ph"], errors="raise").dropna()
+source_bands = pd.cut(paired_ph, [-np.inf, 7.25, 7.30, 7.35, np.inf],
+                      labels=figure4_required_ph_labels[::-1], right=False)
+for ph_stratum, source_n in source_bands.value_counts(sort=False).items():
+    if ph_group_sizes.get(ph_stratum, 0) != source_n:
+        raise AssertionError(f"Figure 4 denominator disagrees with paired gas source for {ph_stratum}.")
+if sum(ph_group_sizes.values()) != len(paired_ph):
+    raise AssertionError("Figure 4 bands do not cover every paired qualifying gas.")
 
 shared_prevalence_max = max(
     float(route_plot_df.max().max()),
@@ -9010,7 +8932,7 @@ sensitivity_suite_path = write_excel_export(
                     "Sensitivity analyses are descriptive and do not redefine the primary cohort.",
                     "Denominator_Audit is the source of truth for sensitivity cohort denominators.",
                     "PCO2_Thresholds is restricted to blood-gas-positive admissions; Analytic_Cohort_Thresholds retains ICD-positive admissions while varying gas thresholds.",
-                    "PCO2_Thresholds and Analytic_Cohort_Thresholds reproduce the historical estimates. Both remain provisional pending Ticket 02 and are excluded from the submission supplement.",
+                    "Stricter thresholds use all eligible, normalized gases from the presentation anchor through discharge. The unknown-source exclusion removes any admission with a qualifying unknown-source gas.",
                     "ICD-era sensitivity is intentionally not included in this submission-facing suite.",
                     "No p-values, regression models, or new prediction models are added.",
                     "Administrative-only exclusion uses the current canonical Administrative RFV label when present.",

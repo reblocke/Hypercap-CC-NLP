@@ -45,7 +45,8 @@ git and required only for authorized local reproduction.
 
 - Cohort flags: `pco2_threshold_any`, `pco2_threshold_0_24h`,
   `qualifying_pco2_mmhg`, `gas_source`, and route-specific indicators for ICD,
-  ABG, and VBG ascertainment.
+  ABG, and VBG ascertainment. Full-stay flags `pco2_threshold_50_55` and
+  `pco2_threshold_55_60` apply the lower cutoff to arterial gases and the higher cutoff to venous and unknown-source gases.
 - Paired qualifying-gas pH audit fields: `qualifying_ph`,
   `qualifying_ph_time`, `qualifying_ph_source_branch`, `qualifying_ph_site`, and
   `qualifying_ph_pairing_status`, used to assess whether pH from the same
@@ -57,8 +58,10 @@ git and required only for authorized local reproduction.
   and grouped presenting-concern categories.
 - Benchmark metrics: mean F1, Cohen's kappa, exact agreement, and partial
   agreement against adjudicated human labels. Direct annotation benchmarking uses
-  `annotation_row_id`, a deterministic non-MIMIC row key, to align adjudicated
-  labels with classifier predictions across the full private annotation sample.
+  the private admission identifier to align adjudication and prediction, with
+  reference order preserved. The classifier receipt binds both workbook hashes.
+
+The analysis derives `documented_imv` from a reliable source timestamp or verified untimed sidecar membership. It summarizes documented presence across all admissions in each Table 1 column.
 
 ### Private IMV timing fields
 
