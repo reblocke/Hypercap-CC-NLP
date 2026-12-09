@@ -52,7 +52,7 @@ Generated outputs are local/private by default:
 - private handoff workbooks: `MIMIC tabular data/MIMICIV all with CC.xlsx` and `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx`
 - required private IMV source-evidence sidecar: `MIMIC tabular data/MIMICIV IMV source provenance.json` and a dated copy under `prior runs/`; never a submission asset
 - optional private direct annotation benchmark outputs: `MIMIC tabular data/annotation_benchmark_with_NLP.xlsx`, `annotation_visit_candidate_scores.csv`, and `annotation_segment_candidate_scores.csv`
-- the full rater methods workbook is private. The submission appendix selects aggregate sheets using the chosen `benchmark_source` in the workbook’s `matched_denominators` sheet. The direct benchmark includes paired prevalence discrepancy. The cohort-overlap benchmark reports aggregate agreement and denominators, including when selected by `auto`. Visit-level examples, including redacted disagreement rows, stay outside the bundle.
+- the full rater methods workbook is private. The submission appendix selects aggregate sheets using the chosen `benchmark_source` in the workbook’s `matched_denominators` sheet. The direct benchmark includes paired prevalence discrepancy. The cohort-overlap benchmark reports aggregate agreement and denominators, including when selected by `auto`. The builder validates the exact case-sensitive column set for each published sheet before replacing the bundle. The rater records `cohort_overlap_status` in the denominators, headline metrics, notes and direct discrepancy. A completed comparison reports its measured count, including zero. A skipped optional comparison reports `not_run` and leaves its count blank. Visit-level examples, including redacted disagreement rows, stay outside the bundle.
 
 Submission-facing aggregate outputs must not include `subject_id`, `hadm_id`, `ed_stay_id`, raw chief complaint text, or other row-level MIMIC data. Private row-level audit files, when generated for local review, are allowed only under ignored output locations and must not be included in `submission_assets/`.
 
@@ -94,6 +94,8 @@ These environment variables change the contract-relevant execution surface:
 | `RATER_NLP_INPUT_FILENAME` | Overrides the rater stage NLP-workbook handoff input |
 | `RATER_ANNOTATION_PATH` | Overrides the annotation workbook used by the rater stage |
 | `RATER_CLASSIFIER_RESULTS_DATE` | Classifier evidence date for an authorized downstream replay. Defaults to the rater output date. Record the original receipt and its SHA-256 in the rater manifest. |
+| `ANALYSIS_RATER_RESULTS_DATE` | Producer date of a staged rater workbook in an analysis-only replay. Defaults to the analysis output date. |
+| `ANALYSIS_CLASSIFIER_ACCEPTANCE_ROOT`, `ANALYSIS_RATER_ACCEPTANCE_ROOT` | For a producer receipt that predates methods-workbook hashes, the private packet directory whose portable `SHA256SUMS.txt` authenticates both the original receipt and the dated workbook. |
 | `RATER_BENCHMARK_SOURCE` | Selects NLP validation denominator: `auto`, `annotation_direct`, or `cohort_overlap` |
 | `RATER_ANNOTATION_BENCHMARK_NLP_FILENAME` | Overrides the direct annotation NLP workbook consumed by the rater stage |
 | `RATER_ANNOTATION_VISIT_CANDIDATE_SCORES_FILENAME` | Overrides the direct annotation visit-candidate sidecar consumed by the rater stage |
@@ -341,7 +343,7 @@ and their producing-stage provenance.
 
 ### Post-preprint submission analysis
 
-For a downstream replay, verify the sealed cohort, classified handoff, IMV sidecar, adjudicated source, direct scored workbook, classifier candidate-score files and classifier methods workbook. Preserve the original classifier receipt under its producer date. Place the verified classifier methods workbook in the new results directory and run `quarto-rater` with `RATER_BENCHMARK_SOURCE=annotation_direct`, then `quarto-analysis`. Record both producer identities in the dated private acceptance receipt.
+For a downstream replay, verify the sealed cohort, classified handoff, IMV sidecar, adjudicated source, direct scored workbook, classifier candidate-score files and classifier methods workbook. Preserve the original classifier receipt under its producer date. Place the verified classifier methods workbook in the new results directory and run `quarto-rater` with `RATER_BENCHMARK_SOURCE=annotation_direct`, then `quarto-analysis`. The analysis verifies both methods workbook hashes before reading the sheets, checks the selected benchmark against its rater receipt and matches the rater’s classifier identity and classified handoff hash to the analysis input. Both producer identities and the verified hashes are recorded in the analysis manifest. For an analysis-only replay, stage the original rater receipt in its fixed QA location and set `ANALYSIS_RATER_RESULTS_DATE` to its producer date. A pre-status rater workbook can be published when its sealed receipt documents a completed overlap comparison. Rerun the rater for an older unmeasured diagnostic.
 
 Table 3 reports broad, gas-positive, early gas, no prior observed IMV, and their early/no-prior intersection. Early means an elapsed interval from zero to strictly less than six hours. Indeterminate IMV order is eligible when only early gas is required. Record admissions, patients, retention, RFV prevalence and signed percentage-point differences. Use patient-cluster draws shared across the compared groups. The first comparison uses the broad parent and the gas restrictions use the gas-positive parent. Include valid draw counts. The private run's aggregate supplement covers the canonical and grouped RFVs, clinical composition, direct timing contrasts, signed near-ties, source discordance and the inclusive 30- and 60-minute ambiguity windows. Source disagreement is assessed across available documented source times.
 
@@ -407,7 +409,7 @@ the ledger. For an external preserved snapshot, set `RESULTS_DIR` to its
 `Results/2026-08-25` directory and `NUMERIC_QA_DIR` to its `artifacts/qa`.
 The combined `quarto-pipeline-audit` requires `ACCEPTED_SNAPSHOT_ROOT` and
 checks this historical evidence before rendering into a separate working
-checkout with an unused `RESULTS_DATE`. Both the Make target and the standalone audit runner require physically separate checkout and snapshot trees. The effective `WORK_DIR` must match the checkout, and every stage uses that checkout’s `Results/<date>`.
+checkout with an unused `RESULTS_DATE`. Both the Make target and the standalone audit runner require physically separate checkout and snapshot trees. The effective `WORK_DIR` must match the checkout, and every stage uses that checkout’s `Results/<date>`. A date is already in use if the results directory or a dated cohort, classifier or analysis receipt exists in the checkout.
 
 Manuscript/preprint files, dated decision history, prior Results directories,
 prior-run manifests, and sealed acceptance evidence are excluded from replacement.

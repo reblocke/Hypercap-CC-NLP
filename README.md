@@ -214,7 +214,7 @@ output, not a fifth core stage. The `quarto-reyan-figures` compatibility alias
 renders the analysis notebook and checks its PDF plus representative figure
 files. See [SPEC](docs/SPEC.md) for their input/output contracts.
 
-For the post-preprint presentation analysis, stage the hash-verified cohort and direct validation handoffs, cohort QA and classifier methods workbook as described in [the pipeline contract](docs/SPEC.md#post-preprint-submission-analysis). In the isolated checkout, set `RATER_CLASSIFIER_RESULTS_DATE` to the sealed classifier date and run the two downstream stages at a new results date. The dated rater workbook supplies the validation appendix.
+For the post-preprint presentation analysis, stage the hash-verified cohort and direct validation handoffs, cohort QA and classifier methods workbook as described in [the pipeline contract](docs/SPEC.md#post-preprint-submission-analysis). In the isolated checkout, set `RATER_CLASSIFIER_RESULTS_DATE` to the sealed classifier date and run the two downstream stages at a new results date. The dated rater workbook supplies the validation appendix. For a legacy classifier receipt, set `ANALYSIS_CLASSIFIER_ACCEPTANCE_ROOT` to its private sealed packet before running the analysis.
 
 ```bash
 RATER_BENCHMARK_SOURCE=annotation_direct RATER_CLASSIFIER_RESULTS_DATE=2026-12-09 make quarto-rater RESULTS_DATE="$RESULTS_DATE"
@@ -225,7 +225,7 @@ For an analysis-only parity run, use an isolated checkout and a new, unused
 results date. Stage the sealed classified workbook with its matching cohort
 source sidecar, producer manifests, requisite cohort QA and both upstream
 methods workbooks. Place the two methods workbooks in the new dated results
-directory. Verify their hashes against the accepted run before rendering
+directory. Set `ANALYSIS_RATER_RESULTS_DATE` to the original rater date and stage its receipt in `artifacts/qa/rater_agreement/`. For a legacy rater receipt, also set `ANALYSIS_RATER_ACCEPTANCE_ROOT` to its sealed packet. The analysis verifies both methods workbooks and their link to the classified input when rendering
 `make quarto-analysis RESULTS_DATE="$RESULTS_DATE"`. Use the existing local
 environment and a private copy of each writable input or QA directory. The
 original evidence directory is reserved for comparison.

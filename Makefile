@@ -78,7 +78,6 @@ quarto-classifier:
 	@test -f "$(RESULTS_DIR)/Hypercap CC NLP Classifier.pdf" || (echo "Missing classifier PDF output." >&2; exit 1)
 
 quarto-rater:
-	@test -f "MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx" || (echo "Missing rater NLP input workbook. Run make quarto-classifier first." >&2; exit 1)
 	@mkdir -p "$(RESULTS_DIR)"
 	RESULTS_DATE="$(RESULTS_DATE)" QUARTO_PYTHON="$(QUARTO_PYTHON)" quarto render "Rater Agreement Analysis.qmd" --to pdf --output-dir "$(RESULTS_DIR)" --output "Rater Agreement Analysis.pdf"
 	@test -f "artifacts/qa/rater_agreement/R3_vs_NLP_summary.txt" || (echo "Missing R3_vs_NLP_summary.txt after quarto rater run." >&2; exit 1)

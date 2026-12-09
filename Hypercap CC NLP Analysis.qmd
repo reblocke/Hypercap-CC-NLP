@@ -4664,6 +4664,74 @@ SUBMISSION_SHEETS = {
         "grouped_confusion_key", "benchmark_notes",
     ),
 }
+# Exact public columns for each aggregate worksheet. Case distinguishes denominators from counts.
+SUBMISSION_COLUMNS = {
+    "Denominator_Audit": (
+        "denominator_label N_admissions percent_of_broad_cohort definition "
+        "row_level_identifiers_exported"
+    ).split(),
+    "Gas_Source": (
+        "sensitivity N_admissions percent_of_broad_cohort unknown_source_gas_n "
+        "respiratory_rfv_percent administrative_rfv_percent"
+    ).split(),
+    "Administrative_Exclusion": (
+        "sensitivity grouped_rfv_category N_admissions excluded_administrative_only_n n_with_category "
+        "percent_with_category difference_pp_vs_primary"
+    ).split(),
+    "PCO2_Thresholds": (
+        "threshold_sensitivity denominator_scope abg_threshold_mmhg vbg_threshold_mmhg "
+        "unknown_threshold_mmhg pco2_evidence_rule N_retained N_denominator "
+        "percent_of_gas_positive_retained respiratory_rfv_percent"
+    ).split(),
+    "Analytic_Cohort_Thresholds": (
+        "threshold_sensitivity denominator_scope abg_threshold_mmhg vbg_threshold_mmhg "
+        "unknown_threshold_mmhg pco2_evidence_rule N_retained N_denominator "
+        "percent_of_analytic_cohort_retained respiratory_rfv_percent"
+    ).split(),
+    "First_Admission_Grouped": (
+        "comparison Comparison_Group category N_all_admissions n_all_admissions pct_all_admissions "
+        "N_first_admissions n_first_admissions pct_first_admissions difference_pp_first_minus_all "
+        "absolute_difference_pp over_2pp_threshold"
+    ).split(),
+    "First_Admission_Counts": "metric count".split(),
+    "Timing_Denominators": "cohort_order cohort_key cohort_label purpose N_admissions pct_of_broad_ehr_cohort".split(),
+    "classifier_config": "parameter value".split(),
+    "prototype_metadata": "rvc_code rvc_label precedence_rank prototype_count appendix_rows_used prototype_total".split(),
+    "normalization_resources": "resource count notes".split(),
+    "grouped_mapping": "rvc_code rvc_label mapping_scope".split(),
+    "matched_denominators": "metric value".split(),
+    "headline_metrics": (
+        "benchmark_source N_matched N_adjudicated_rows N_unmatched_adjudicated "
+        "cohort_overlap_matched_rows matched_rate_vs_adjudicated exact_rate mean_jaccard "
+        "median_jaccard IQR_jaccard jaccard_q1 jaccard_q3 mean_f1_set micro_f1_set "
+        "f1_defined_categories macro_cohen_kappa macro_gwet_ac1 macro_percent_agreement "
+        "macro_cohen_kappa_defined_categories macro_gwet_ac1_defined_categories "
+        "macro_agreement_defined_categories micro_percent_agreement cohort_overlap_status"
+    ).split(),
+    "set_agreement_ci": "metric estimate ci_low ci_high n_boot seed".split(),
+    "per_category_metrics": (
+        "category_code category_label N adjudicated_support nlp_positives tp fp fn tn precision "
+        "recall f1"
+    ).split(),
+    "per_category_ci": "category_code category_label metric estimate ci_low ci_high n_boot defined_draws seed".split(),
+    "confusion_canonical": (
+        "adjudicated_category RVC-INJ RVC-SYM-RESP RVC-SYM-CIRC RVC-SYM-NERV RVC-SYM-DIG RVC-SYM-GU "
+        "RVC-SYM-MSK RVC-SYM-SKIN RVC-SYM-EYE RVC-SYM-GEN RVC-SYM-PSY RVC-DIS RVC-TEST RVC-DIAG "
+        "RVC-TREAT RVC-ADMIN RVC-UNCL __none__"
+    ).split(),
+    "confusion_grouped": (
+        "adjudicated_category RVC-INJ RVC-SYM RVC-DIS RVC-TEST RVC-DIAG RVC-TREAT RVC-ADMIN RVC-UNCL "
+        "__none__"
+    ).split(),
+    "grouped_confusion_key": "grouped_code grouped_label".split(),
+    "benchmark_notes": "note value".split(),
+    "prevalence_discrepancy": (
+        "category canonical_label manuscript_group n_admissions n_patients human_positive "
+        "nlp_positive human_pct nlp_pct tp fp fn tn sensitivity specificity discrepancy_pp ci_low_pp "
+        "ci_high_pp valid_replicates bootstrap_replicates bootstrap_seed sampling_design "
+        "inference_scope overlap_with_analysis_admissions cohort_overlap_status"
+    ).split(),
+}
 SUBMISSION_SOURCE_NOTEBOOK = "Hypercap CC NLP Analysis.qmd"
 SUBMISSION_CANONICAL_SOURCE_DATA_FILE = CANONICAL_NLP_FILENAME
 SUBMISSION_LABEL_TO_FIGURE_KEY = {
@@ -4933,33 +5001,142 @@ def validation_appendix_source(workbook) -> str:
     return source
 
 
+def submission_producer_receipt(path: Path, stage: str, results_date: str) -> tuple[dict, str]:
+    content = path.read_bytes()
+    receipt = json.loads(content)
+    git = receipt.get("git", {})
+    if (
+        receipt.get("stage") != stage or receipt.get("results_date") != results_date
+        or git.get("dirty") is not False or not re.fullmatch(r"[0-9a-f]{40}", git.get("commit") or "")
+    ):
+        raise ValueError(f"Invalid {stage} producer identity or date in {path.name}.")
+    return receipt, hashlib.sha256(content).hexdigest()
+
+
+def submission_workbook_proof(
+    work_dir: Path, receipt: dict, receipt_path: Path, receipt_digest: str, filename: str, output_key: str,
+) -> dict:
+    """Bind the workbook to its dated producer, using a sealed checksum list for older receipts."""
+    stage, label = receipt["stage"], receipt["results_date"]
+    workbook_key = f"Results/{label}/{filename}"
+    outputs = receipt["outputs"]
+    if outputs.get(f"{output_key}_path") != workbook_key:
+        raise ValueError(f"Unexpected {stage} producer workbook path for {filename}.")
+    hash_key = f"{output_key}_sha256"
+    legacy = hash_key not in outputs
+    if legacy:
+        variable = f"ANALYSIS_{stage.upper()}_ACCEPTANCE_ROOT"
+        root = os.getenv(variable)
+        if not root:
+            raise ValueError(f"Set {variable} to the sealed packet for the {stage} producer receipt.")
+        receipt_key = receipt_path.relative_to(work_dir).as_posix()
+        needed = {receipt_key, workbook_key}
+        sums = {}
+        for line in (Path(root) / "SHA256SUMS.txt").read_text().splitlines():
+            match = re.fullmatch(r"([0-9a-f]{64}) [ *](.+)", line)
+            if match and match[2] in needed:
+                if match[2] in sums:
+                    raise ValueError(f"Duplicate sealed {stage} SHA-256 entry for {match[2]}.")
+                sums[match[2]] = match[1]
+        if sums.get(receipt_key) != receipt_digest:
+            raise ValueError(f"Sealed {stage} receipt SHA-256 mismatch.")
+        digest = sums.get(workbook_key)
+    else:
+        digest = outputs[hash_key]
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError(f"Missing or invalid {stage} producer SHA-256 for {filename}.")
+    return {
+        "producer_results_date": label, "producer_commit": receipt["git"]["commit"],
+        "producer_receipt_sha256": receipt_digest, "source_workbook": workbook_key,
+        "source_workbook_sha256": digest, "digest_source": "sealed_packet" if legacy else "producer_receipt",
+    }
+
+
+def submission_methods_provenance(work_dir: Path, results_date: str, classified_digest: str) -> dict:
+    rater_date = os.getenv("ANALYSIS_RATER_RESULTS_DATE") or results_date
+    rater_path = work_dir / "artifacts/qa/rater_agreement/R3_vs_NLP_run_manifest.json"
+    rater, rater_digest = submission_producer_receipt(rater_path, "rater", rater_date)
+    inputs = rater["inputs"]
+    source = inputs.get("classifier_source", {})
+    classifier_date = source.get("classifier_results_date")
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", classifier_date or ""):
+        raise ValueError("Rater receipt lacks the dated classifier producer. Rerun the rater stage.")
+    classifier_path = work_dir / "MIMIC tabular data/prior runs" / f"{classifier_date} classifier_run_manifest.json"
+    classifier, classifier_digest = submission_producer_receipt(classifier_path, "classifier", classifier_date)
+    if (source.get("classifier_receipt_sha256") != classifier_digest
+            or source.get("classifier_commit") != classifier["git"]["commit"]):
+        raise ValueError("Classifier receipt disagrees with the rater producer.")
+    if (not re.fullmatch(r"[0-9a-f]{64}", classified_digest)
+            or classified_digest != source.get("canonical_output_sha256")
+            or classified_digest != classifier["outputs"].get("canonical_output_sha256")):
+        raise ValueError("Classified handoff SHA-256 differs between the analysis, rater and classifier.")
+    mode = inputs.get("benchmark_source")
+    if mode not in {"annotation_direct", "cohort_overlap"}:
+        raise ValueError("Invalid benchmark_source in rater producer receipt.")
+    classifier_proof = submission_workbook_proof(
+        work_dir, classifier, classifier_path, classifier_digest,
+        "NLP_Classifier_Supplement_Tables.xlsx", "nlp_classifier_supplement_tables",
+    )
+    rater_proof = submission_workbook_proof(
+        work_dir, rater, rater_path, rater_digest,
+        "Rater_Benchmark_Supplement_Tables.xlsx", "rater_benchmark_supplement_tables",
+    )
+    rater_proof["benchmark_source"] = mode
+    if rater_proof["digest_source"] == "sealed_packet":
+        # Pre-status workbooks may say "0 matched" when the optional comparison never ran.
+        audit = rater.get("cohort_overlap_join_audit", {})
+        if (audit.get("key_strategy") in {None, "not_run"} or audit.get("coverage_status") == "not_run"
+                or type(audit.get("matched_rows")) is not int or audit["matched_rows"] < 0):
+            raise ValueError("Rerun the rater stage to publish the unmeasured legacy overlap diagnostic.")
+    return {"classifier": classifier_proof, "rater": rater_proof, "classified_handoff_sha256": classified_digest}
+
+
 def copy_aggregate_sheets(
-    source_path: Path, destination_path: Path, sheet_names: Iterable[str], *, validation_appendix: bool = False,
+    source_path: Path, destination_path: Path, sheet_names: Iterable[str], *, proof: dict | None = None,
 ) -> str | None:
-    """Copy allowlisted aggregate values and return the selected benchmark for a validation appendix."""
+    """Verify the source bytes and copy only the approved aggregate columns."""
     from openpyxl import Workbook
 
-    restricted = {
-        "subject_id", "hadm_id", "ed_stay_id", "stay_id", "annotation_row_id",
-        "encounter_id", "ed_triage_cc", "chiefcomplaint", "chief_complaint",
-        "chief_complaint_redacted", "raw_presenting_concern",
-    }
-    source = load_workbook(source_path, read_only=True, data_only=True)
+    if proof is not None:
+        content = source_path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != proof["source_workbook_sha256"]:
+            raise ValueError(f"Producer SHA-256 mismatch for {source_path.name}.")
+        source = load_workbook(BytesIO(content), read_only=True, data_only=True)
+    else:
+        source = load_workbook(source_path, read_only=True, data_only=True)
     output = Workbook()
     output.remove(output.active)
     try:
-        benchmark_source = validation_appendix_source(source) if validation_appendix else None
-        if benchmark_source == "annotation_direct":
-            sheet_names = (*sheet_names, "prevalence_discrepancy")
+        benchmark_source = None
+        if proof and "benchmark_source" in proof:
+            benchmark_source = validation_appendix_source(source)
+            if benchmark_source != proof["benchmark_source"]:
+                raise ValueError("Workbook benchmark_source disagrees with its rater producer.")
+            if benchmark_source == "annotation_direct":
+                sheet_names = (*sheet_names, "prevalence_discrepancy")
+        legacy_rater = benchmark_source is not None and proof["digest_source"] == "sealed_packet"
         for name in sheet_names:
+            expected = SUBMISSION_COLUMNS[name]
             rows = iter(source[name].values)
-            header = next(rows)
-            if restricted.intersection(str(value).strip().lower() for value in header):
-                raise ValueError(f"Restricted fields in aggregate sheet {name}")
+            header = next(rows, ())
+            add_status_column = (
+                legacy_rater and name in {"headline_metrics", "prevalence_discrepancy"}
+                and "cohort_overlap_status" not in header
+            )
+            published_header = (*header, "cohort_overlap_status") if add_status_column else header
+            if len(published_header) != len(expected) or set(published_header) != set(expected):
+                raise ValueError(f"Unexpected column schema in aggregate sheet {name}.")
             target = output.create_sheet(name)
-            target.append(header)
+            target.append(published_header)
+            add_status_row = legacy_rater and name in {"matched_denominators", "benchmark_notes"}
+            if add_status_row:
+                label_index = header.index("metric" if name == "matched_denominators" else "note")
             for row in rows:
-                target.append(row)
+                target.append((*row, "completed") if add_status_column else row)
+                if add_status_row and row[label_index] == "cohort_overlap_status":
+                    add_status_row = False
+            if add_status_row:
+                target.append(["completed" if col == "value" else "cohort_overlap_status" for col in header])
         output.save(destination_path)
         return benchmark_source
     finally:
@@ -4969,7 +5146,7 @@ def copy_aggregate_sheets(
 
 def build_submission_asset_bundle(
     output_dir: Path = OUTPUT_DIR,
-) -> tuple[Path, Path, pd.DataFrame]:
+) -> tuple[Path, Path, pd.DataFrame, dict]:
     """Copy the clean manuscript/supplement submission asset allowlist into one directory."""
 
     def _copy_submission_asset(source_path: Path, destination_path: Path, spec: dict) -> str | None:
@@ -4980,7 +5157,7 @@ def build_submission_asset_bundle(
         if conversion == "selected_sheets":
             return copy_aggregate_sheets(
                 source_path, destination_path, SUBMISSION_SHEETS[source_path.name],
-                validation_appendix=spec["producer_stage"] == "rater",
+                proof=methods.get(spec["producer_stage"]),
             )
         if conversion != "pdf_to_png":
             raise ValueError(f"Unsupported submission asset conversion: {conversion}")
@@ -5014,6 +5191,7 @@ def build_submission_asset_bundle(
     if missing:
         raise FileNotFoundError("Missing required submission assets in the dated results: " + ", ".join(missing))
 
+    methods = submission_methods_provenance(WORK_DIR, RESULTS_DATE, analysis_input_sha256)
     bundle_dir = output_dir / SUBMISSION_ASSET_DIRNAME
     if bundle_dir.is_symlink() or (bundle_dir.exists() and not bundle_dir.is_dir()):
         raise ValueError(f"Expected a local submission asset directory: {bundle_dir}")
@@ -5070,7 +5248,7 @@ def build_submission_asset_bundle(
         scope="submission",
         formats=["csv"],
     )
-    return bundle_dir, manifest_path, manifest_df
+    return bundle_dir, manifest_path, manifest_df, methods
 
 
 def build_submission_manifest(
@@ -9295,7 +9473,9 @@ Package only the manuscript and cited-supplement assets needed for journal submi
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-011e
-submission_assets_dir, submission_asset_manifest_path, submission_asset_manifest = build_submission_asset_bundle(OUTPUT_DIR)
+submission_assets_dir, submission_asset_manifest_path, submission_asset_manifest, submission_methods = (
+    build_submission_asset_bundle(OUTPUT_DIR)
+)
 note_export(submission_assets_dir)
 note_export(submission_asset_manifest_path)
 submission_manifest = build_submission_manifest(
@@ -9755,6 +9935,7 @@ analysis_manifest["stage"] = "analysis"
 analysis_manifest["results_date"] = RESULTS_DATE
 analysis_manifest["analysis_input_path"] = _manifest_relpath(ANALYSIS_INPUT_PATH)
 analysis_manifest["analysis_input_sha256"] = analysis_input_sha256
+analysis_manifest["submission_methods"] = submission_methods
 analysis_manifest["imv_source_provenance_path"] = _manifest_relpath(IMV_SOURCE_PROVENANCE_PATH)
 analysis_manifest["imv_source_provenance_sha256"] = imv_source_provenance_sha256
 analysis_manifest["outputs"] = {

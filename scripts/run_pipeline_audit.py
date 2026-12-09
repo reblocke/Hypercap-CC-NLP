@@ -101,6 +101,12 @@ def audit_results_directory(work_dir: Path) -> Path:
     if destination.exists() or destination.is_symlink():
         raise ValueError(f"Results/{label} already exists. Choose an unused RESULTS_DATE.")
 
+    prior_runs = work_dir / "MIMIC tabular data" / "prior runs"
+    for stage in ("cohort", "classifier", "analysis"):
+        receipt = prior_runs / f"{label} {stage}_run_manifest.json"
+        if receipt.exists() or receipt.is_symlink():
+            raise ValueError(f"Producer receipt {receipt.name} already exists. Choose an unused RESULTS_DATE.")
+
     # Fixed-name handoffs and QA files are written independently of RESULTS_DATE.
     # Directory links, individual linked files, and shared hard links defeat isolation.
     for name in ("MIMIC tabular data", "artifacts/qa", "debug", "Annotation/Full Annotations/Agreement Metrics"):
