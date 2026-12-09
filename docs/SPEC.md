@@ -28,10 +28,10 @@ Stage ownership is fixed to those notebooks. `make quarto-reyan-figures` remains
 | `MIMICIV_hypercap_EXT_cohort.qmd` | BigQuery-backed MIMIC-IV HOSP/ICU/ED data, the official derived `ventilation` concept, and local `.env` settings | `MIMIC tabular data/MIMICIV all with CC.xlsx` and required private `MIMICIV IMV source provenance.json`; dated manifests/audits under `MIMIC tabular data/prior runs/`; QA payloads under `artifacts/qa/cohort/` |
 | `Hypercap CC NLP Classifier.qmd` | `MIMIC tabular data/MIMICIV all with CC.xlsx` unless overridden by `CLASSIFIER_INPUT_FILENAME`; optional private annotation workbook when `CLASSIFIER_ANNOTATION_BENCHMARK_MODE` is `auto` or `required` | `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx`; optional direct annotation benchmark workbooks/sidecars under `MIMIC tabular data/`; dated manifests/audits under `MIMIC tabular data/prior runs/` |
 | `Rater Agreement Analysis.qmd` | Canonical NLP workbook plus private annotation workbook (`RATER_ANNOTATION_PATH` when overridden); optional direct annotation NLP benchmark workbook and candidate sidecars | Agreement audits, direct-vs-cohort benchmark diagnostics, and summaries under `artifacts/qa/rater_agreement/` |
-| `Hypercap CC NLP Analysis.qmd` | `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx` unless overridden by `ANALYSIS_INPUT_FILENAME`, plus its matching required private `MIMICIV IMV source provenance.json` | Figures, tables, PDFs, submission bundle, and analysis exports under `Results/YYYY-MM-DD/`; QA checks under `artifacts/qa/analysis/` |
+| `Hypercap CC NLP Analysis.qmd` | `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx` unless overridden by `ANALYSIS_INPUT_FILENAME`, plus its matching required private `MIMICIV IMV source provenance.json`, cohort QA, and the classifier and rater methods workbooks for Appendix 1 | Figures, tables, PDFs, submission bundle, and analysis exports under `Results/YYYY-MM-DD/`; QA checks under `artifacts/qa/analysis/` |
 | `Chart Review Sample Calc.qmd` | Local R package environment plus notebook inputs | `Results/YYYY-MM-DD/Chart Review Sample Calc.html` and `Results/YYYY-MM-DD/Chart Review Sample Calc_files/` |
 
-Pipeline order is `cohort -> classifier -> rater -> analysis`. The analysis stage's statistical estimates come from the canonical NLP workbook. The committed `analysis_manifest.yml` freezes definition-only manuscript rules including the admission-level unit of analysis, RFV taxonomy, gas thresholds, timing windows, pH/HCO3 bands, and sensitivity definitions. The clean submission bundle copies selected publication-facing assets into `Results/YYYY-MM-DD/submission_assets/` and writes `submission_assets_manifest.csv`. Direct analysis-stage renders must not fail solely because optional upstream supplement workbooks are absent; missing optional upstream assets are recorded under `artifacts/qa/analysis/submission_asset_optional_missing.csv`.
+Pipeline order is `cohort -> classifier -> rater -> analysis`. The analysis stage's statistical estimates come from the canonical NLP workbook. The committed `analysis_manifest.yml` freezes definition-only manuscript rules including the admission-level unit of analysis, RFV taxonomy, gas thresholds, timing windows, pH/HCO3 bands, and sensitivity definitions. The clean submission bundle copies selected publication-facing assets into `Results/YYYY-MM-DD/submission_assets/` and writes `submission_assets_manifest.csv`. Complete submission packaging requires both upstream methods workbooks. An analysis-only replay uses verified copies under the selected results date.
 
 Manual annotation workbook curation remains private and independent. The public `Annotation/` directory contains only classifier resource CSVs and the example resource manifest.
 
@@ -41,17 +41,18 @@ Generated outputs are local/private by default:
 
 - stage PDFs: `Results/YYYY-MM-DD/MIMICIV_hypercap_EXT_cohort.pdf`, `Hypercap CC NLP Classifier.pdf`, `Rater Agreement Analysis.pdf`, and `Hypercap CC NLP Analysis.pdf`
 - chart-review render: `Results/YYYY-MM-DD/Chart Review Sample Calc.html` plus its HTML bundle
-- manuscript assets: `Figure 1.pdf`, `Figure 2-4.pdf/.xlsx`, `Table 1-2.xlsx`, supplement figure aliases `Figure S1-S10.pdf/.png`, and selected `Figure S*.xlsx` workbooks as produced by the analysis notebook
+- manuscript assets: `Figure 1.pdf`, `Figure 2-4.pdf/.xlsx`, `Table 1-2.xlsx`, supplement figures `Figure S1-S10.pdf/.png`, and selected `Figure S*.xlsx` workbooks as produced by the analysis notebook
 - submission bundle: `Results/YYYY-MM-DD/submission_assets/`
 - run-level output manifest and reviewer README: `Results/YYYY-MM-DD/submission_manifest.xlsx`, `submission_manifest.csv`, and `OUTPUTS_README.md`
-- supplement-ready aggregate analysis workbooks: `Supplementary_Table_Acid_Base_Source_Missingness.xlsx`, `Candidate_Definition_Yield_Composition.xlsx`, `Sensitivity_Analysis_Suite.xlsx`, and `IMV_Qualifying_Gas_Timing_Sensitivity.xlsx`
+- aggregate analysis workbooks for first admissions, early qualifying gas, gas source, administrative-only exclusion, the provisional stricter PCO2 thresholds, observed IMV timing, and separate pH/bicarbonate source availability; see the [manuscript mapping](MANUSCRIPT_MAPPING.md)
+- Supplementary Appendix 1 uses `Appendix_1_Classifier.xlsx` and `Appendix_1_Validation.xlsx` in the bundle
 - IMV timing sensitivity assets: `Figure S10.pdf`, `Figure S10.xlsx`, and `imv_timing_manuscript_summary.md`
 - cohort-stage IMV timing QA: `artifacts/qa/cohort/imv_qualifying_gas_timing_audit.csv`
 - QA/debug/manifests: `artifacts/qa/cohort/`, `artifacts/qa/rater_agreement/`, `artifacts/qa/analysis/`, `artifacts/qa/baselines/`, and `debug/...`
 - private handoff workbooks: `MIMIC tabular data/MIMICIV all with CC.xlsx` and `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx`
 - required private IMV source-evidence sidecar: `MIMIC tabular data/MIMICIV IMV source provenance.json` and a dated copy under `prior runs/`; never a submission asset
 - optional private direct annotation benchmark outputs: `MIMIC tabular data/annotation_benchmark_with_NLP.xlsx`, `annotation_visit_candidate_scores.csv`, and `annotation_segment_candidate_scores.csv`
-- rater supplement validation outputs include direct-benchmark denominator notes, per-category support/precision/recall/F1, bootstrap confidence intervals, canonical/grouped confusion matrices, and redacted disagreement examples; encounter identifiers remain excluded from supplement-facing disagreement sheets
+- the full rater methods workbook is private. The submission appendix selects aggregate benchmark sheets. Visit-level examples, including redacted disagreement rows, stay outside the bundle.
 
 Submission-facing aggregate outputs must not include `subject_id`, `hadm_id`, `ed_stay_id`, raw chief complaint text, or other row-level MIMIC data. Private row-level audit files, when generated for local review, are allowed only under ignored output locations and must not be included in `submission_assets/`.
 
@@ -346,7 +347,8 @@ Current cohort-stage invariants:
 - The IMV timing sensitivity uses strict timestamp ordering relative to
   `qualifying_pco2_time`; it does not alter cohort enrollment or establish a
   causal effect of ventilation.
-- Analysis-stage candidate definition and sensitivity outputs are descriptive supplement-ready summaries only. They do not redefine the primary cohort, add regression/prediction models, or create new chief-concern categories.
+- The sensitivity cohorts are descriptive. The early qualifying-gas comparisons use <6 h and ≤24 h. Table 1 retains descriptive outcomes. The submission workflow excludes the candidate phenotype catalogue, joint pH/bicarbonate states, legacy post-ventilation-only exclusion, ventilation regressions and separate clinical outcome plots.
+- Qualifying-gas pH pairing, the legacy Table 1 IMV flag, stricter PCO2 results and category-specific F1 remain pending review in Ticket 02. See the [manuscript mapping](MANUSCRIPT_MAPPING.md#results-pending-scientific-correction).
 - Frozen submission pH bands are `<7.20`, `7.20-7.24`, `7.25-7.29`, `7.30-7.34`, `7.35-7.44`, and `>=7.45`.
 - Frozen submission bicarbonate bands are `<22`, `22-27`, `28-33`, and `>=34`.
 - POC itemid QC telemetry does not itself gate cohort enrollment logic.
@@ -385,7 +387,13 @@ producer SHA and to explicit aggregate workbook/CSV/JSON sources. The static
 snapshot assertions without requiring private inputs. The live
 `make numbers-check-live RESULTS_DATE=<accepted-date>` target additionally
 validates aggregate sources, figure/submission denominators, generated IMV
-summary text, and extractable `N=` labels in publication PDFs.
+summary text, and extractable `N=` labels in publication PDFs. The run-level
+manifest date, producer and full historical figure inventory must agree with
+the ledger. For an external preserved snapshot, set `RESULTS_DIR` to its
+`Results/2026-08-25` directory and `NUMERIC_QA_DIR` to its `artifacts/qa`.
+The combined `quarto-pipeline-audit` requires `ACCEPTED_SNAPSHOT_ROOT` and
+checks this historical evidence before rendering into a separate working
+checkout with an unused `RESULTS_DATE`.
 
 Manuscript/preprint files, dated decision history, prior Results directories,
 prior-run manifests, and sealed acceptance evidence are excluded from replacement.
@@ -395,10 +403,22 @@ generated artifact in place, and require a new dated full run after correcting i
 producer. Numeric-audit reports remain aggregate-only under
 `artifacts/qa/numeric_consistency/`.
 
+For the submission refactor, preserve both the accepted August run and the
+original IMV parity control. The historical 14-workbook comparison still
+requires its full inventory. In the submission route, the candidate-definition
+workbook is retired and the acid-base source workbook retains
+`Source_Missingness`, `Frozen_Band_Rules` and `Notes`. Report those differences
+explicitly. Verify admission membership and RFV slots exactly and compare
+retained substantive cells, including those outside the 14-workbook control,
+to the preserved pre-refactor results with the existing numerical tolerance.
+Also check the retained figure denominators and their source matrices. Record
+the sealed producer hashes, retirement list and comparison results privately.
+A static check or successful render alone cannot establish empirical parity.
+
 A valid private pipeline run satisfies all of the following:
 
 - `make quarto-pipeline RESULTS_DATE=<date>` renders the four stage PDFs into `Results/<date>/`
-- `make quarto-chart-review RESULTS_DATE=<date>` renders the chart-review HTML bundle into `Results/<date>/`
+- the optional sample-size calculation renders its HTML bundle when `make quarto-chart-review RESULTS_DATE=<date>` is requested
 - private handoff workbooks exist at `MIMIC tabular data/MIMICIV all with CC.xlsx` and `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx`
 - both private handoffs contain all eleven IMV timing fields, and every
   gas-positive admission has exactly one of the four temporal strata
@@ -407,9 +427,8 @@ A valid private pipeline run satisfies all of the following:
   reject incorrect relabeling in both directions
 - the IMV timing QA audit, sensitivity workbook, Figure S10 source/display
   files, and prespecified summary exist and contain aggregate data only
-- the explicit IMV-ticket parity comparison passes for cohort membership,
-  RFV1-RFV5 assignments, and the 14 prespecified existing workbooks after the
-  captured baseline itself passes manifest-integrity validation
+- the historical IMV control validates its captured inventory and the submission
+  refactor meets the retained-output comparison above
 - an archive-enabled cohort smoke test confirms the in-memory-only untimed IMV
   source flag is absent from every optional row-level workbook export
 - QA payloads land under `artifacts/qa/cohort/`, `artifacts/qa/rater_agreement/`, `artifacts/qa/analysis/`, and `artifacts/qa/baselines/`

@@ -4,6 +4,7 @@ QUARTO_PYTHON ?= $(PWD)/.venv/bin/python
 RESULTS_DATE ?= $(shell date +%Y-%m-%d)
 RESULTS_DIR ?= Results/$(RESULTS_DATE)
 BASELINE ?= latest
+NUMERIC_QA_DIR ?= artifacts/qa
 STAGE ?= all
 R_REQUIRED_PACKAGES ?= consort presize kappaSize irr
 
@@ -49,7 +50,7 @@ numbers-check:
 	uv run python scripts/audit_numeric_claims.py --check
 
 numbers-check-live:
-	uv run python scripts/audit_numeric_claims.py --check --results-dir "$(RESULTS_DIR)" --artifacts-dir artifacts/qa --require-sources --report-dir artifacts/qa/numeric_consistency
+	uv run python scripts/audit_numeric_claims.py --check --results-dir "$(RESULTS_DIR)" --artifacts-dir "$(NUMERIC_QA_DIR)" --require-sources --report-dir artifacts/qa/numeric_consistency
 
 clean-generated:
 	rm -rf Results/*
@@ -83,7 +84,7 @@ quarto-rater:
 	@test -f "artifacts/qa/rater_agreement/R3_vs_NLP_summary.txt" || (echo "Missing R3_vs_NLP_summary.txt after quarto rater run." >&2; exit 1)
 	@test -f "$(RESULTS_DIR)/Rater Agreement Analysis.pdf" || (echo "Missing rater PDF output." >&2; exit 1)
 
-quarto-analysis: r-packages
+quarto-analysis:
 	@test -f "MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx" || (echo "Missing analysis input workbook. Run make quarto-classifier first." >&2; exit 1)
 	@mkdir -p "$(RESULTS_DIR)"
 	RESULTS_DATE="$(RESULTS_DATE)" QUARTO_PYTHON="$(QUARTO_PYTHON)" quarto render "Hypercap CC NLP Analysis.qmd" --to pdf --output-dir "$(RESULTS_DIR)" --output "Hypercap CC NLP Analysis.pdf"
@@ -105,5 +106,8 @@ quarto-chart-review: r-packages
 quarto-pipeline: quarto-cohort quarto-classifier quarto-rater quarto-analysis
 
 quarto-pipeline-audit: lint test
+	@test -n "$(ACCEPTED_SNAPSHOT_ROOT)" && test -d "$(ACCEPTED_SNAPSHOT_ROOT)" || (echo "Set ACCEPTED_SNAPSHOT_ROOT to the preserved August snapshot directory." >&2; exit 1)
+	@test "$$(cd "$(ACCEPTED_SNAPSHOT_ROOT)" && pwd -P)" != "$$(pwd -P)" || (echo "Run the pipeline audit in a separate checkout from the accepted snapshot." >&2; exit 1)
+	@test "$(RESULTS_DATE)" != "2026-08-25" && test ! -e "$(RESULTS_DIR)" || (echo "Choose a fresh RESULTS_DATE with an unused results directory." >&2; exit 1)
+	$(MAKE) numbers-check-live RESULTS_DATE=2026-08-25 RESULTS_DIR="$(ACCEPTED_SNAPSHOT_ROOT)/Results/2026-08-25" NUMERIC_QA_DIR="$(ACCEPTED_SNAPSHOT_ROOT)/artifacts/qa"
 	uv run python scripts/run_pipeline_audit.py --baseline "$(BASELINE)" --strictness fail_on_key_anomalies
-	$(MAKE) numbers-check-live RESULTS_DATE="$(RESULTS_DATE)"

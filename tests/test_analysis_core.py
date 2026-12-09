@@ -11,18 +11,18 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from openpyxl import Workbook, load_workbook
 
 
 WORK_DIR = Path(__file__).resolve().parents[1]
 ANALYSIS_NOTEBOOK = WORK_DIR / "Hypercap CC NLP Analysis.qmd"
 HELPER_FUNCTIONS = [
+    "copy_aggregate_sheets",
     "ensure_required_columns",
     "to_binary_flag",
     "_binary_or_zero",
     "classify_icd_category_vectorized",
     "classify_inclusion_type_vectorized",
-    "binary_crosstab_yes_no",
-    "symptom_distribution_by_overlap",
     "classify_gas_source_overlap",
     "get_rfv_name_cols",
     "resolve_encounter_id",
@@ -89,16 +89,10 @@ HELPER_FUNCTIONS = [
     "select_figure4_analysis_ph",
     "derive_ph_severity",
     "first_hco3_qc_pass_mask",
-    "assign_frozen_ph_band",
-    "assign_frozen_hco3_band",
-    "derive_acid_base_state",
     "build_acid_base_source_missingness_table",
-    "build_candidate_definition_membership",
-    "summarize_candidate_definition_yield",
     "_administrative_only_rfv_mask",
     "build_administrative_exclusion_sensitivity",
     "build_gas_source_sensitivity_summary",
-    "build_icd_era_sensitivity_summary",
     "_any_numeric_candidate_ge",
     "source_specific_pco2_threshold_mask",
     "build_pco2_threshold_sensitivity_summary",
@@ -109,8 +103,6 @@ HELPER_FUNCTIONS = [
     "build_acidemia_severity_denominator_audit",
     "build_acidemia_timing_denominator_audit",
     "summarize_labels_per_encounter",
-    "_ordered_categories_for_comorbidity_summary",
-    "summarize_rfv_prevalence_by_comorbidity",
     "format_median_iqr",
 ]
 HELPER_CONSTANTS = {
@@ -119,7 +111,6 @@ HELPER_CONSTANTS = {
     "RFV_GROUP_ORDER",
     "RFV_LABEL_ALIASES",
     "CANONICAL_TO_GROUP",
-    "COMORBIDITY_FLAGS",
     "TIMING_SAFEGUARD_COHORTS",
     "TIMING_SAFEGUARD_SIMILARITY_THRESHOLD_PP",
     "IMV_TIMING_STRATA",
@@ -140,7 +131,6 @@ HELPER_CONSTANTS = {
     "PREVALENCE_CI_LEVEL",
     "FROZEN_PH_BAND_ORDER",
     "FROZEN_HCO3_BAND_ORDER",
-    "ACID_BASE_STATE_ORDER",
 }
 
 
@@ -172,6 +162,7 @@ def _load_analysis_helpers() -> dict[str, object]:
     namespace = {
         "np": np, "pd": pd, "Path": Path, "re": re,
         "Any": Any, "hashlib": hashlib, "json": json,
+        "Workbook": Workbook, "load_workbook": load_workbook,
     }
     exec(compile(helper_module, str(ANALYSIS_NOTEBOOK), "exec"), namespace)
     return namespace
@@ -247,8 +238,6 @@ COHORT_PROVENANCE_HELPERS = _load_cohort_provenance_helpers()
 resolve_required_columns = HELPERS["ensure_required_columns"]
 classify_icd_category_vectorized = HELPERS["classify_icd_category_vectorized"]
 classify_inclusion_type_vectorized = HELPERS["classify_inclusion_type_vectorized"]
-binary_crosstab_yes_no = HELPERS["binary_crosstab_yes_no"]
-symptom_distribution_by_overlap = HELPERS["symptom_distribution_by_overlap"]
 classify_gas_source_overlap = HELPERS["classify_gas_source_overlap"]
 get_rfv_name_cols = HELPERS["get_rfv_name_cols"]
 resolve_encounter_id = HELPERS["resolve_encounter_id"]
@@ -311,16 +300,10 @@ select_analysis_ph = HELPERS["select_analysis_ph"]
 select_paired_qualifying_ph_for_figure4 = HELPERS["select_paired_qualifying_ph_for_figure4"]
 select_figure4_analysis_ph = HELPERS["select_figure4_analysis_ph"]
 derive_ph_severity = HELPERS["derive_ph_severity"]
-assign_frozen_ph_band = HELPERS["assign_frozen_ph_band"]
-assign_frozen_hco3_band = HELPERS["assign_frozen_hco3_band"]
-derive_acid_base_state = HELPERS["derive_acid_base_state"]
 build_acid_base_source_missingness_table = HELPERS["build_acid_base_source_missingness_table"]
-build_candidate_definition_membership = HELPERS["build_candidate_definition_membership"]
-summarize_candidate_definition_yield = HELPERS["summarize_candidate_definition_yield"]
 _administrative_only_rfv_mask = HELPERS["_administrative_only_rfv_mask"]
 build_administrative_exclusion_sensitivity = HELPERS["build_administrative_exclusion_sensitivity"]
 build_gas_source_sensitivity_summary = HELPERS["build_gas_source_sensitivity_summary"]
-build_icd_era_sensitivity_summary = HELPERS["build_icd_era_sensitivity_summary"]
 source_specific_pco2_threshold_mask = HELPERS["source_specific_pco2_threshold_mask"]
 build_pco2_threshold_sensitivity_summary = HELPERS["build_pco2_threshold_sensitivity_summary"]
 build_analytic_cohort_threshold_sensitivity_summary = HELPERS[
@@ -331,7 +314,6 @@ build_acidemia_ph_source_audit = HELPERS["build_acidemia_ph_source_audit"]
 build_acidemia_severity_denominator_audit = HELPERS["build_acidemia_severity_denominator_audit"]
 build_acidemia_timing_denominator_audit = HELPERS["build_acidemia_timing_denominator_audit"]
 summarize_labels_per_encounter = HELPERS["summarize_labels_per_encounter"]
-summarize_rfv_prevalence_by_comorbidity = HELPERS["summarize_rfv_prevalence_by_comorbidity"]
 
 
 def test_classify_icd_category_vectorized_precedence() -> None:
@@ -503,6 +485,72 @@ def test_clustered_bootstrap_ci_is_deterministic_and_matches_point_estimates() -
         repeated.sort_index(axis=1),
         check_dtype=False,
     )
+
+
+def test_timing_prevalence_keeps_labels_and_repeated_admissions_aligned() -> None:
+    respiratory = "Symptom – Respiratory"
+    digestive = "Symptom – Digestive"
+    # Each patient has precisely one respiratory admission out of two. Every
+    # patient bootstrap draw therefore gives 50%, even when a patient is drawn twice.
+    frame = pd.DataFrame(
+        {
+            "subject_id": [9, 8, 9, 8],
+            "hadm_id": [902, 801, 901, 802],
+            "RFV1_name": [digestive, digestive, respiratory, digestive],
+            "RFV5_name": ["", respiratory, respiratory, ""],
+            "any_hypercap_icd": [1, 0, 0, 1],
+            "pco2_threshold_any": [1, 1, 1, 1],
+            "dt_qualifying_hypercapnia_hours": [6, 5, 24, 25],
+        },
+        index=[32, 12, 81, 23],
+    )
+    intervals = summarize_multilabel_prevalence_with_clustered_ci(
+        frame.assign(cohort="All"), strata="cohort", n_bootstrap=64
+    ).set_index("category")
+    assert intervals.loc[respiratory, [
+        "n_with_category", "N_group", "n_clusters", "ci_lower", "ci_upper"
+    ]].tolist() == [2, 4, 2, 50, 50]
+
+    # The 6h admission is outside the strict early group; the 24h admission
+    # is inside the inclusive group. The repeated RFV is one event per admission.
+    membership = build_timing_safeguard_cohort_membership(frame)
+    assert set(frame.loc[membership["first_gas_within_6h"], "hadm_id"]) == {801}
+    assert set(frame.loc[membership["first_gas_within_24h"], "hadm_id"]) == {801, 901, 902}
+    prevalence = summarize_timing_safeguard_rfv_prevalence(frame, grouped=False)
+    counts = prevalence.loc[prevalence["category"].eq(respiratory)].set_index("cohort_key")
+    assert counts.loc["first_gas_within_6h", ["n_with_category", "N_group"]].tolist() == [1, 1]
+    assert counts.loc["first_gas_within_24h", ["n_with_category", "N_group"]].tolist() == [2, 3]
+    assert counts.loc["first_gas_within_24h", "pct_of_encounters"] == pytest.approx(200 / 3)
+
+
+def test_submission_workbook_copies_only_selected_aggregate_sheets(tmp_path: Path) -> None:
+    source = tmp_path / "rater-source.xlsx"
+    destination = tmp_path / "methods.xlsx"
+    workbook = Workbook()
+    scores = workbook.active
+    scores.title = "Performance"
+    scores.append(["category", "precision", "recall"])
+    scores.append(["Respiratory", 0.625, None])
+    scores.append(["Digestive", None, 0])
+    workbook.create_sheet("Private alignments").append(["annotation_row_id", "text"])
+    workbook.save(source)
+
+    HELPERS["copy_aggregate_sheets"](source, destination, ["Performance"])
+    with destination.open("rb") as stream:
+        submitted = load_workbook(stream, read_only=True)
+        assert submitted.sheetnames == ["Performance"]
+        assert list(submitted["Performance"].values) == [
+            ("category", "precision", "recall"),
+            ("Respiratory", 0.625, None),
+            ("Digestive", None, 0),
+        ]
+        submitted.close()
+
+    for sheet in ("Missing sheet", "Private alignments"):
+        rejected = tmp_path / f"{sheet}.xlsx"
+        with pytest.raises((ValueError, KeyError)):
+            HELPERS["copy_aggregate_sheets"](source, rejected, ["Performance", sheet])
+        assert not rejected.exists()
 
 
 def test_clustered_bootstrap_ci_fails_closed_without_patient_cluster() -> None:
@@ -786,85 +834,7 @@ def test_acidemia_denominator_audits_are_aggregate_only() -> None:
         assert forbidden_columns.isdisjoint(aggregate_frame.columns)
 
 
-def test_summarize_rfv_prevalence_by_comorbidity_uses_multilabel_sets() -> None:
-    df = pd.DataFrame(
-        {
-            "hadm_id": [1, 2, 3],
-            "RFV1_name": ["Symptom – Respiratory", "Symptom – Digestive", "Symptom – Respiratory"],
-            "RFV2_name": ["Symptom – Nervous", "Symptom – Respiratory", ""],
-            "flag_copd": [1, 0, 1],
-            "flag_osa_ohs": [0, 1, 0],
-            "flag_chf": [1, 0, 0],
-            "flag_neuromuscular": [0, 1, 0],
-            "flag_opioid_substance": [0, 0, 1],
-            "flag_pneumonia": [1, 0, 0],
-        }
-    )
-
-    grouped, denominators = summarize_rfv_prevalence_by_comorbidity(df, grouped=True)
-    copd_respiratory = grouped.loc[
-        grouped["flag_column"].eq("flag_copd") & grouped["category"].eq("Respiratory")
-    ].iloc[0]
-    copd_nervous = grouped.loc[
-        grouped["flag_column"].eq("flag_copd") & grouped["category"].eq("Nervous")
-    ].iloc[0]
-
-    assert copd_respiratory["pct_flag_encounters_with_category"] == 100.0
-    assert copd_nervous["pct_flag_encounters_with_category"] == 50.0
-    assert grouped["non_mutually_exclusive"].all()
-    assert set(denominators["flag_column"]) == {
-        "flag_copd",
-        "flag_osa_ohs",
-        "flag_chf",
-        "flag_neuromuscular",
-        "flag_opioid_substance",
-        "flag_pneumonia",
-    }
-
-
-def test_frozen_acid_base_bands_and_states_are_deterministic() -> None:
-    ph_values = pd.Series([7.19, 7.20, 7.249, 7.25, 7.299, 7.30, 7.349, 7.35, 7.449, 7.45, np.nan])
-    hco3_values = pd.Series([21.9, 22.0, 27.9, 28.0, 33.9, 34.0, np.nan])
-
-    assert assign_frozen_ph_band(ph_values).astype("string").fillna("<NA>").tolist() == [
-        "<7.20",
-        "7.20-7.24",
-        "7.20-7.24",
-        "7.25-7.29",
-        "7.25-7.29",
-        "7.30-7.34",
-        "7.30-7.34",
-        "7.35-7.44",
-        "7.35-7.44",
-        ">=7.45",
-        "<NA>",
-    ]
-    assert assign_frozen_hco3_band(hco3_values).astype("string").fillna("<NA>").tolist() == [
-        "<22",
-        "22-27",
-        "22-27",
-        "28-33",
-        "28-33",
-        ">=34",
-        "<NA>",
-    ]
-
-    states = derive_acid_base_state(
-        pd.Series([7.20, 7.30, 7.25, 7.40, 7.46, 7.40, np.nan]),
-        pd.Series([21, 24, 30, 30, 35, 24, 30]),
-    )
-    assert states.astype("string").tolist() == [
-        "acidemic with low HCO3",
-        "acidemic with reference HCO3",
-        "acidemic with elevated HCO3",
-        "non-acidemic with elevated HCO3",
-        "alkalemic with elevated HCO3",
-        "non-acidemic without elevated HCO3",
-        "indeterminate",
-    ]
-
-
-def test_candidate_definition_and_sensitivity_summaries_are_aggregate_and_source_aware() -> None:
+def test_sensitivity_summaries_are_aggregate_and_source_aware() -> None:
     df = pd.DataFrame(
         {
             "subject_id": [1, 2, 3, 4],
@@ -895,21 +865,6 @@ def test_candidate_definition_and_sensitivity_summaries_are_aggregate_and_source
         }
     )
 
-    membership = build_candidate_definition_membership(df)
-    assert membership["Broad EHR hypercapnia cohort"].tolist() == [True, True, True, True]
-    assert membership["Any qualifying gas"].tolist() == [False, True, True, True]
-    assert membership["Gas-only"].tolist() == [False, True, True, False]
-    assert membership["ICD-only"].tolist() == [True, False, False, False]
-    assert membership["Both ICD + gas"].tolist() == [False, False, False, True]
-    assert membership["Early gas <=6h"].tolist() == [False, True, False, False]
-    assert membership["ICD + early gas"].tolist() == [False, False, False, True]
-    assert membership["Exclude post-ventilation-only gas"].tolist() == [True, True, False, True]
-
-    yield_summary = summarize_candidate_definition_yield(df, membership)
-    retained = yield_summary.set_index("candidate_definition")["N_retained"].to_dict()
-    assert retained["Early gas <=24h"] == 2
-    assert retained["Exclude post-ventilation-only gas"] == 3
-
     gas_source_summary = build_gas_source_sensitivity_summary(df).set_index("sensitivity")
     assert gas_source_summary.loc["Exclude any UNKNOWN-source gas evidence", "N_admissions"] == 3
     assert gas_source_summary.loc["Gas-positive excluding UNKNOWN-source gas", "N_admissions"] == 2
@@ -936,6 +891,9 @@ def test_candidate_definition_and_sensitivity_summaries_are_aggregate_and_source
     assert analytic_threshold_summary.loc["Primary thresholds", "N_retained"] == 4
 
     denominator_audit = build_sensitivity_denominator_audit(df).set_index("denominator_label")
+    assert denominator_audit.loc["Broad EHR cohort", "N_admissions"] == 4
+    assert denominator_audit.loc["First qualifying gas <=24h", "N_admissions"] == 2
+    assert denominator_audit.loc["First qualifying gas <6h", "N_admissions"] == 1
     assert denominator_audit.loc["Blood-gas-positive", "N_admissions"] == 3
     assert denominator_audit.loc["ICD-positive", "N_admissions"] == 2
     assert denominator_audit.loc["Gas-only", "N_admissions"] == 2
@@ -944,9 +902,6 @@ def test_candidate_definition_and_sensitivity_summaries_are_aggregate_and_source
     assert denominator_audit.loc["First admission per patient", "N_admissions"] == 4
     assert denominator_audit.loc["Exclude administrative-only RFV", "N_admissions"] == 3
     assert denominator_audit.loc["Exclude any UNKNOWN-source gas evidence", "N_admissions"] == 3
-
-    icd_era_summary = build_icd_era_sensitivity_summary(df)
-    assert set(icd_era_summary["icd_era"]) == {"pre_ICD10", "ICD10_era"}
 
 
 def test_pco2_threshold_sensitivity_uses_overlapping_source_specific_evidence() -> None:

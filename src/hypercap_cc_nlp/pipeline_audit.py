@@ -35,16 +35,16 @@ QUARTO_STAGE_COMMANDS: tuple[tuple[str, str], ...] = (
 )
 
 ANALYSIS_EXPORT_FILENAMES: tuple[str, ...] = (
-    "RFV_Labels_Per_Encounter_Summary.xlsx",
-    "Symptom_Composition_by_Hypercapnia_Definition.xlsx",
-    "Symptom_Composition_Pivot_ChartReady.xlsx",
-    "Symptom_Composition_by_ABG_VBG_Overlap.xlsx",
-    "Symptom_Composition_by_Gas_Source_Overlap.xlsx",
-    "Symptom_Composition_by_ICD_Gas_Overlap.xlsx",
-    "ICD_Positive_Subset_Breakdown.xlsx",
-    "ICD_vs_Gas_Performance.xlsx",
-    "Ascertainment_Overlap_Intersections.xlsx",
-    "Ascertainment_Overlap_UpSet.png",
+    "Table 1.xlsx",
+    "Table 2.xlsx",
+    "Figure 1.pdf",
+    "Figure 2.xlsx",
+    "Figure 3.xlsx",
+    "Figure 4.xlsx",
+    "Figure S10.xlsx",
+    "Sensitivity_Analysis_Suite.xlsx",
+    "Timing_Safeguard_RFV_Comparison.xlsx",
+    "IMV_Qualifying_Gas_Timing_Sensitivity.xlsx",
 )
 
 KEY_QA_METRICS: tuple[str, ...] = (

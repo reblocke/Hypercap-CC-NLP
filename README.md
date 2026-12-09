@@ -107,8 +107,8 @@ numeric-claims check and private-only audit routes.
 ### Restricted Rendering Prerequisites
 
 An authorized classifier/pipeline run also requires the locked spaCy English
-model to load. The analysis and optional chart-review targets run the
-`r-packages` prerequisite, which can install or change local R packages.
+model to load. The optional chart-review target runs `r-packages`, which can
+install or change local R packages. The analysis notebook runs in Python.
 Quarto and TinyTeX are required for PDF rendering; TinyTeX installation changes
 the local toolchain. These are restricted-rendering setup steps, not public
 test requirements. Check their versions and availability on the authorized
@@ -152,7 +152,7 @@ The canonical pipeline is Quarto-first and notebook-native:
 1. `MIMICIV_hypercap_EXT_cohort.qmd` - cohort assembly from BigQuery-backed MIMIC-IV tables
 2. `Hypercap CC NLP Classifier.qmd` - presenting-concern normalization/classification
 3. `Rater Agreement Analysis.qmd` - adjudicator/rater agreement and NLP benchmark analyses
-4. `Hypercap CC NLP Analysis.qmd` - merged manuscript analysis, figures, tables, and submission bundle
+4. `Hypercap CC NLP Analysis.qmd` - manuscript analysis, figures, tables, and submission bundle
 
 The `quarto-pipeline` Make target runs the four stages in the order above;
 the individual targets are `quarto-cohort`, `quarto-classifier`,
@@ -180,6 +180,15 @@ output, not a fifth core stage. The `quarto-reyan-figures` compatibility alias
 renders the analysis notebook and checks its PDF plus representative figure
 files. See [SPEC](docs/SPEC.md) for their input/output contracts.
 
+For an analysis-only parity run, use an isolated checkout and a new, unused
+results date. Stage the sealed classified workbook with its matching cohort
+source sidecar, producer manifests, requisite cohort QA and both upstream
+methods workbooks. Place the two methods workbooks in the new dated results
+directory. Verify their hashes against the accepted run before rendering
+`make quarto-analysis RESULTS_DATE="$RESULTS_DATE"`. Use the existing local
+environment and a private copy of each writable input or QA directory. The
+original evidence directory is reserved for comparison.
+
 Generated outputs are written locally under `Results/YYYY-MM-DD/` and are ignored by git.
 QA/debug outputs are written locally under `artifacts/qa/...` and `debug/...` and are ignored by git.
 
@@ -193,7 +202,8 @@ A successful private run produces:
 - Manuscript tables and figures under `Results/YYYY-MM-DD/`
 - A curated `Results/YYYY-MM-DD/submission_assets/` bundle with main figures `Figure 1`-`Figure 4`, supplement figures `Figure S1`-`Figure S10`, tables, source-data workbooks, and `submission_assets_manifest.csv`
 - Run-level reviewer manifests `submission_manifest.xlsx`, `submission_manifest.csv`, and `OUTPUTS_README.md`
-- Aggregate supplement-ready acid-base missingness, candidate-definition, and sensitivity-suite workbooks
+- Aggregate results for first-admission and first-priority analyses, the early qualifying-gas comparisons, the gas-source and administrative-only sensitivities, and acid-base source availability
+- Classifier and validation sources for Supplementary Appendix 1, assembled from selected sheets of the private upstream methods workbooks
 - The aggregate IMV timing outputs `IMV_Qualifying_Gas_Timing_Sensitivity.xlsx`,
   `Figure S10.pdf`, `Figure S10.xlsx`, and
   `imv_timing_manuscript_summary.md`, plus the aggregate-only cohort QA file
@@ -219,9 +229,11 @@ The `v0.1.1` release refreshes metadata for the verified ATS abstract while pres
 | Common presenting-concern categories | `Hypercap CC NLP Analysis.qmd` | `Table 2.xlsx` |
 | IMV timing relative to the qualifying gas | `Hypercap CC NLP Analysis.qmd` | `Figure S10.pdf`, `Figure S10.xlsx`, `IMV_Qualifying_Gas_Timing_Sensitivity.xlsx` |
 | Classifier supplement tables | `Hypercap CC NLP Classifier.qmd` | `NLP_Classifier_Supplement_Tables.xlsx` |
-| Rater benchmark supplement tables | `Rater Agreement Analysis.qmd` | `Rater_Benchmark_Supplement_Tables.xlsx` |
+| Rater benchmark supplement tables | `Rater Agreement Analysis.qmd` | `Rater_Benchmark_Supplement_Tables.xlsx` (private source) |
 
-See [`docs/MANUSCRIPT_MAPPING.md`](docs/MANUSCRIPT_MAPPING.md) for the fuller mapping.
+Review the [exhibit and claim mapping](docs/MANUSCRIPT_MAPPING.md) before
+using outputs for submission. It identifies the historical results carried
+forward pending scientific correction in Ticket 02.
 
 ## Quality Checks
 
@@ -240,15 +252,23 @@ manifest is an accepted **historical inspection date**, never a fresh-run
 destination. A mismatch in preserved results requires producer investigation
 and a separate new dated run, not edits to the accepted output.
 
-The full private reproducibility audit **rerenders the four restricted Quarto
-stages**, can replace canonical private handoffs and dated Results outputs,
-and writes audit logs under ignored `debug/` before checking metrics and live
-numeric claims. The `quarto-pipeline-audit` target also runs lint/tests. Its
-historical `2026-04-29` example is an inspection context, never a rerun date.
-Use a new unused results date only after reviewing ownership and backups for
-the canonical private files; do not run it merely as a documentation check.
-It requires approved private inputs and clean run provenance; see
-[SPEC acceptance checks](docs/SPEC.md#acceptance-checks).
+For a full private audit, set `ACCEPTED_SNAPSHOT_ROOT` to the preserved
+August snapshot and `RESULTS_DATE` to a new, unused date in a separate
+authorized checkout. The snapshot must contain its original `Results/2026-08-25/`
+and `artifacts/qa/` trees, including the sealed acceptance audit. Confirm
+backup and ownership of the writable checkout’s canonical handoffs before running:
+
+```bash
+make quarto-pipeline-audit ACCEPTED_SNAPSHOT_ROOT="$ACCEPTED_SNAPSHOT_ROOT" RESULTS_DATE="$RESULTS_DATE"
+```
+
+The target runs lint and tests, then checks the August ledger against the
+snapshot before rendering all four stages in the writable checkout. The stage
+audit checks the newly generated manuscript outputs and writes its findings
+under `debug/pipeline_audit/`. To inspect historical numbers alone, use
+`make numbers-check-live RESULTS_DIR="$ACCEPTED_SNAPSHOT_ROOT/Results/2026-08-25" NUMERIC_QA_DIR="$ACCEPTED_SNAPSHOT_ROOT/artifacts/qa"`.
+Inspect the [retained-output parity criteria](docs/SPEC.md#acceptance-checks)
+before accepting a submission refactor.
 
 The IMV parity utility has separate `capture` and `compare` modes. Capture
 creates a fresh requested private baseline and must never overwrite or recapture
