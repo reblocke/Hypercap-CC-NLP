@@ -373,7 +373,7 @@ IMV_SOURCE_RECORD_NO_TIME_COLUMN = (
     "_imv_source_record_evidence_without_reliable_timestamp"
 )
 IMV_SOURCE_PROVENANCE_FILENAME = "MIMICIV IMV source provenance.json"
-IMV_SOURCE_PROVENANCE_SCHEMA_VERSION = 1
+IMV_SOURCE_PROVENANCE_SCHEMA_VERSION = 2
 IMV_SOURCE_PROJECTION_COLUMNS = (
     "subject_id",
     "hadm_id",
@@ -2406,6 +2406,10 @@ def load_blood_gas_itemid_manifest(path: Path) -> dict[str, Any]:
         key_name="icu.excluded_po2_itemids",
     )
     icu_ph = _coerce_itemid_list(icu.get("ph_itemids", []), key_name="icu.ph_itemids")
+    icu_ph_abg = _coerce_itemid_list(icu["ph_abg_itemids"], key_name="icu.ph_abg_itemids")
+    icu_ph_vbg = _coerce_itemid_list(icu["ph_vbg_itemids"], key_name="icu.ph_vbg_itemids")
+    if set(icu_ph_abg) & set(icu_ph_vbg) or not set(icu_ph_abg + icu_ph_vbg) <= set(icu_ph):
+        raise ValueError("ICU pH site mappings must be disjoint subsets of retained pH items.")
     icu_hco3 = _coerce_itemid_list(icu.get("hco3_itemids", []), key_name="icu.hco3_itemids")
     icu_spec = _coerce_itemid_list(
         icu.get("specimen_type_itemids", []),
@@ -2520,6 +2524,8 @@ def load_blood_gas_itemid_manifest(path: Path) -> dict[str, Any]:
             "po2_vbg_itemids": icu_po2_vbg,
             "excluded_po2_itemids": icu_po2_excluded,
             "ph_itemids": icu_ph,
+            "ph_abg_itemids": icu_ph_abg,
+            "ph_vbg_itemids": icu_ph_vbg,
             "hco3_itemids": icu_hco3,
             "specimen_type_itemids": icu_spec,
             "allow_pattern_fallback": allow_pattern_fallback,
@@ -2616,6 +2622,8 @@ ICU_PCO2_UNKNOWN_SQL_ARRAY = _sql_int_array(ICU_PCO2_UNKNOWN_ITEMIDS)  # BigQuer
 ICU_PO2_SQL_ARRAY = _sql_int_array(ICU_PO2_ITEMIDS)  # BigQuery array literal for ICU pO2 itemids.
 ICU_PO2_ABG_SQL_ARRAY = _sql_int_array(ICU_PO2_ABG_ITEMIDS)  # BigQuery array literal for ICU ABG pO2 subtype itemids.
 ICU_PO2_VBG_SQL_ARRAY = _sql_int_array(ICU_PO2_VBG_ITEMIDS)  # BigQuery array literal for ICU VBG pO2 subtype itemids.
+ICU_PH_ABG_SQL_ARRAY = _sql_int_array(BLOOD_GAS_MANIFEST["icu"]["ph_abg_itemids"])
+ICU_PH_VBG_SQL_ARRAY = _sql_int_array(BLOOD_GAS_MANIFEST["icu"]["ph_vbg_itemids"])
 ICU_PH_SQL_ARRAY = _sql_int_array(ICU_PH_ITEMIDS)  # BigQuery array literal for ICU pH itemids.
 ICU_HCO3_SQL_ARRAY = _sql_int_array(ICU_HCO3_ITEMIDS)  # BigQuery array literal for ICU HCO3 itemids.
 ICU_SPECIMEN_SQL_ARRAY = _sql_int_array(ICU_SPECIMEN_TYPE_ITEMIDS)  # BigQuery array literal for ICU specimen-type itemids.
@@ -5651,36 +5659,6 @@ hosp_pco2_base AS (
   WHERE r.val IS NOT NULL
     AND (CASE WHEN r.uom_nospace = 'kpa' THEN r.val * 7.50062 ELSE r.val END) BETWEEN 5 AND 200
 ),
-hosp_pco2_clean AS (
-  SELECT
-    p.*,
-    h.ph_value AS qualifying_ph,
-    h.charttime AS qualifying_ph_time,
-    CASE
-      WHEN h.ph_value IS NOT NULL THEN 'LAB'
-      ELSE NULL
-    END AS qualifying_ph_source_branch,
-    CASE
-      WHEN h.ph_value IS NOT NULL THEN p.site
-      ELSE NULL
-    END AS qualifying_ph_site,
-    CASE
-      WHEN h.ph_value IS NOT NULL THEN 'paired_same_specimen_panel'
-      ELSE 'qualifying_panel_missing_ph'
-    END AS qualifying_ph_pairing_status
-  FROM hosp_pco2_base p
-  LEFT JOIN hosp_ph_clean h
-    ON h.hadm_id = p.hadm_id
-   AND h.specimen_id = p.specimen_id
-   AND ABS(TIMESTAMP_DIFF(h.charttime, p.charttime, MINUTE)) <= 10
-  QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY p.hadm_id, p.charttime, p.specimen_id, p.itemid
-    ORDER BY
-      CASE WHEN h.charttime = p.charttime THEN 0 ELSE 1 END,
-      ABS(TIMESTAMP_DIFF(h.charttime, p.charttime, SECOND)),
-      h.itemid
-  ) = 1
-),
 icu_pco2_itemids AS (
   SELECT itemid, LOWER(label) AS lbl
   FROM `{PHYS}.{ICU}.d_items`
@@ -5711,34 +5689,14 @@ icu_ph_raw AS (
   WHERE ce.itemid IN UNNEST({ICU_PH_SQL_ARRAY})
     AND (ce.valuenum IS NOT NULL OR ce.value IS NOT NULL)
 ),
-icu_ph_ranked AS (
-  SELECT
-    r.*,
-    s.specimen_type_text,
-    ROW_NUMBER() OVER (
-      PARTITION BY r.hadm_id, r.stay_id, r.charttime, r.itemid
-      ORDER BY ABS(TIMESTAMP_DIFF(r.charttime, s.charttime, SECOND))
-    ) AS specimen_rank
-  FROM icu_ph_raw r
-  LEFT JOIN icu_specimen s
-    ON s.stay_id = r.stay_id
-   AND ABS(TIMESTAMP_DIFF(r.charttime, s.charttime, MINUTE)) <= 120
-),
 icu_ph_clean AS (
-  SELECT
-    hadm_id,
-    stay_id,
-    itemid,
-    charttime,
+  SELECT DISTINCT hadm_id, stay_id, charttime, itemid, ph_value,
     CASE
-      WHEN REGEXP_CONTAINS(COALESCE(specimen_type_text, ''), r'arter|\\bart\\b') THEN 'arterial'
-      WHEN REGEXP_CONTAINS(COALESCE(specimen_type_text, ''), r'ven|central|mixed') THEN 'venous'
-      ELSE 'unknown'
-    END AS site,
-    ph_value
-  FROM icu_ph_ranked
+      WHEN itemid IN UNNEST({ICU_PH_ABG_SQL_ARRAY}) THEN 'arterial'
+      WHEN itemid IN UNNEST({ICU_PH_VBG_SQL_ARRAY}) THEN 'venous'
+    END AS site
+  FROM icu_ph_raw
   WHERE ph_value BETWEEN 6.3 AND 7.8
-    AND (specimen_rank = 1 OR specimen_type_text IS NULL)
 ),
 icu_pco2_raw AS (
   SELECT
@@ -5768,9 +5726,9 @@ icu_pco2_ranked AS (
   SELECT
     r.*,
     s.specimen_type_text,
-    ROW_NUMBER() OVER (
+    DENSE_RANK() OVER (
       PARTITION BY r.hadm_id, r.stay_id, r.charttime, r.itemid
-      ORDER BY ABS(TIMESTAMP_DIFF(r.charttime, s.charttime, SECOND))
+      ORDER BY ABS(TIMESTAMP_DIFF(r.charttime, s.charttime, MICROSECOND)), s.specimen_type_text
     ) AS specimen_rank
   FROM icu_pco2_raw r
   LEFT JOIN icu_specimen s
@@ -5797,41 +5755,47 @@ icu_pco2_base AS (
     AND (specimen_rank = 1 OR specimen_type_text IS NULL)
     AND (CASE WHEN uom_nospace = 'kpa' THEN val * 7.50062 ELSE val END) BETWEEN 5 AND 200
 ),
-icu_pco2_clean AS (
-  SELECT
-    p.*,
-    h.ph_value AS qualifying_ph,
-    h.charttime AS qualifying_ph_time,
-    CASE
-      WHEN h.ph_value IS NOT NULL THEN 'POC'
-      ELSE NULL
-    END AS qualifying_ph_source_branch,
-    CASE
-      WHEN h.ph_value IS NOT NULL THEN h.site
-      ELSE NULL
-    END AS qualifying_ph_site,
-    CASE
-      WHEN h.ph_value IS NOT NULL THEN 'paired_same_time_panel'
-      ELSE 'qualifying_panel_missing_ph'
-    END AS qualifying_ph_pairing_status
-  FROM icu_pco2_base p
-  LEFT JOIN icu_ph_clean h
-    ON h.hadm_id = p.hadm_id
-   AND h.stay_id = p.stay_id
-   AND h.site = p.site
-   AND ABS(TIMESTAMP_DIFF(h.charttime, p.charttime, MINUTE)) <= 10
-  QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY p.hadm_id, p.stay_id, p.charttime, p.itemid
-    ORDER BY
-      CASE WHEN h.charttime = p.charttime THEN 0 ELSE 1 END,
-      ABS(TIMESTAMP_DIFF(h.charttime, p.charttime, SECOND)),
-      h.itemid
+gas_for_pairing AS (
+  SELECT * FROM hosp_pco2_base
+  UNION ALL
+  SELECT * FROM icu_pco2_base
+),
+panel_ph AS (
+  SELECT DISTINCT hadm_id, specimen_id AS panel_key, 'LAB' AS branch,
+    CAST(NULL AS STRING) AS site, charttime, ph_value, itemid
+  FROM hosp_ph_clean
+  UNION ALL
+  SELECT hadm_id, stay_id, 'POC', site, charttime, ph_value, itemid
+  FROM icu_ph_clean
+  WHERE site IS NOT NULL
+),
+nearest_ph AS (
+  SELECT DISTINCT p.*, h.charttime AS ph_time, h.ph_value, h.itemid AS ph_itemid
+  FROM gas_for_pairing p
+  LEFT JOIN panel_ph h
+    ON h.hadm_id = p.hadm_id AND h.branch = p.source_branch
+   AND h.panel_key = COALESCE(p.specimen_id, p.stay_id)
+   AND (p.source_branch = 'LAB' OR p.site = h.site)
+   AND ABS(TIMESTAMP_DIFF(h.charttime, p.charttime, MICROSECOND)) <= 600000000
+  QUALIFY DENSE_RANK() OVER (
+    PARTITION BY p.hadm_id, p.source_branch, p.specimen_id, p.stay_id, p.charttime, p.itemid, p.site
+    ORDER BY ABS(TIMESTAMP_DIFF(h.charttime, p.charttime, MICROSECOND))
   ) = 1
 ),
 all_pco2 AS (
-  SELECT * FROM hosp_pco2_clean
-  UNION ALL
-  SELECT * FROM icu_pco2_clean
+  SELECT * EXCEPT(ph_time, ph_value, ph_itemid),
+    IF(COUNT(ph_value) = 1, MIN(ph_value), NULL) AS qualifying_ph,
+    IF(COUNT(ph_value) = 1, MIN(ph_time), NULL) AS qualifying_ph_time,
+    IF(COUNT(ph_value) = 1, source_branch, NULL) AS qualifying_ph_source_branch,
+    IF(COUNT(ph_value) = 1, site, NULL) AS qualifying_ph_site,
+    CASE
+      WHEN COUNT(ph_value) > 1 THEN 'ambiguous_nearest_panel'
+      WHEN COUNT(ph_value) = 0 THEN 'qualifying_panel_missing_ph'
+      WHEN source_branch = 'LAB' THEN 'paired_same_specimen_panel'
+      ELSE 'paired_same_time_panel'
+    END AS qualifying_ph_pairing_status
+  FROM nearest_ph
+  GROUP BY ALL
 ),
 stay_pco2 AS (
   SELECT
@@ -5955,7 +5919,9 @@ qualifying_flags AS (
     hadm_id,
     MAX(IF(site = 'arterial', 1, 0)) AS abg_hypercap_threshold,
     MAX(IF(site = 'venous', 1, 0)) AS vbg_hypercap_threshold,
-    MAX(IF(site = 'unknown', 1, 0)) AS unknown_hypercap_threshold
+    MAX(IF(site = 'unknown', 1, 0)) AS unknown_hypercap_threshold,
+    MAX(IF(pco2_mmhg >= IF(site = 'arterial', 50, 55), 1, 0)) AS pco2_threshold_50_55,
+    MAX(IF(pco2_mmhg >= IF(site = 'arterial', 55, 60), 1, 0)) AS pco2_threshold_55_60
   FROM qualifying_candidates
   GROUP BY hadm_id
 ),
@@ -6071,6 +6037,8 @@ SELECT
   f.abg_hypercap_threshold,
   f.vbg_hypercap_threshold,
   f.unknown_hypercap_threshold,
+  f.pco2_threshold_50_55,
+  f.pco2_threshold_55_60,
   q.qualifying_pco2_time,
   q.qualifying_pco2_mmhg,
   q.qualifying_site,
@@ -6117,7 +6085,25 @@ LEFT JOIN first_other o
   ON o.hadm_id = q.hadm_id
 """
 
+# Verify the active dictionary before using the approved ICU site mappings.
+typed_gas_labels = {
+    "pco2_abg_itemids": "Arterial CO2 Pressure", "pco2_vbg_itemids": "Venous CO2 Pressure",
+    "ph_abg_itemids": "PH (Arterial)", "ph_vbg_itemids": "PH (Venous)",
+}
+expected_gas_labels = {
+    item: label for group, label in typed_gas_labels.items() for item in BLOOD_GAS_MANIFEST["icu"][group]
+}
+gas_dictionary = run_sql_bq(
+    f"SELECT itemid, label, linksto FROM `{PHYS}.{ICU}.d_items` WHERE itemid IN UNNEST(@itemids)",
+    {"itemids": list(expected_gas_labels)},
+)
+if (gas_dictionary["itemid"].duplicated().any() or not gas_dictionary["linksto"].eq("chartevents").all()
+        or gas_dictionary.set_index("itemid")["label"].to_dict() != expected_gas_labels):
+    raise ValueError("Active ICU item definitions differ from the verified qualifying-gas site mappings.")
 co2_thresh = run_sql_bq(sql("co2_thresholds_sql"))
+strict_threshold_cols = ["pco2_threshold_50_55", "pco2_threshold_55_60"]
+if not co2_thresh[strict_threshold_cols].isin([0, 1]).all().all():
+    raise ValueError("Missing or invalid full-stay threshold result in the qualifying-gas extraction.")
 print("Admissions meeting thresholds:", len(co2_thresh))
 qualifying_anchor_fallback_n = 0
 qualifying_anchor_ed_n = 0
@@ -6158,6 +6144,7 @@ for c in icd_cols:
         cohort_any[c] = cohort_any[c].fillna(0).astype(int)
 
 for c in [
+    *strict_threshold_cols,
     "abg_hypercap_threshold",
     "vbg_hypercap_threshold",
     "pco2_threshold_any",
@@ -7258,6 +7245,7 @@ SELECT
   pe.hadm_id,
   pe.stay_id,
   pe.itemid,
+  pe.statusdescription,
   pe.starttime
 FROM `{PHYS}.{ICU}.procedureevents` AS pe
 JOIN hadms AS h
@@ -7271,7 +7259,7 @@ imv_procedure_events = run_sql_bq(
         "itemids": list(IMV_PROCEDURE_ITEM_LABELS),
     },
 )
-required_procedure_event_columns = {"hadm_id", "stay_id", "itemid", "starttime"}
+required_procedure_event_columns = {"hadm_id", "stay_id", "itemid", "starttime", "statusdescription"}
 missing_procedure_event_columns = sorted(
     required_procedure_event_columns.difference(imv_procedure_events.columns)
 )
@@ -7280,6 +7268,14 @@ if missing_procedure_event_columns:
         "Explicit IMV procedureevents query missing required columns: "
         f"{missing_procedure_event_columns}."
     )
+def validate_imv_procedure_statuses(status: pd.Series) -> dict[str, int]:
+    """Paused, stopped and finished are documented delivery states in procedureevents."""
+    if not status.isin(["Paused", "Stopped", "FinishedRunning"]).all():
+        raise ValueError("Unverified IMV procedure status; inspect the source before assigning presence.")
+    return {str(label): int(n) for label, n in status.value_counts().items()}
+
+
+imv_procedure_status_counts = validate_imv_procedure_statuses(imv_procedure_events["statusdescription"])
 for id_column in ("hadm_id", "stay_id", "itemid"):
     imv_procedure_events[id_column] = pd.to_numeric(
         imv_procedure_events[id_column], errors="coerce"
@@ -7408,6 +7404,7 @@ RUN_METADATA["imv_source_validation"] = {
     "admissions_with_robust_imv": int(
         robust_imv_sources["robust_imv_observed"].sum()
     ),
+    "procedure_status_counts": imv_procedure_status_counts,
     "admissions_with_source_record_imv_evidence_without_reliable_timestamp": int(
         robust_imv_sources[IMV_SOURCE_RECORD_NO_TIME_COLUMN].sum()
     ),
@@ -7441,6 +7438,17 @@ WHERE
   (icd_version = 9 AND REPLACE(icd_code, '.', '') IN ('9670','9671','9672','9604','9390','9391','9399'))
 """
 
+# ICD-9 96.70–72 specify invasive ventilation. Airway placement alone and
+# route-unspecified ICD-10 ventilation titles remain billing comparators.
+verified_billing_codes = ["9670", "9671", "9672"]
+billing_dictionary = run_sql_bq(
+    f"SELECT icd_code, long_title FROM `{PHYS}.{HOSP}.d_icd_procedures` "
+    "WHERE icd_version = 9 AND icd_code IN UNNEST(@codes)",
+    {"codes": verified_billing_codes},
+)
+if (sorted(billing_dictionary["icd_code"]) != verified_billing_codes or not
+        billing_dictionary["long_title"].str.startswith("Continuous invasive mechanical ventilation", na=False).all()):
+    raise ValueError("Unverified invasive ventilation billing-code definitions.")
 vent_proc = run_sql_bq(sql("vent_proc_sql"))
 vent_proc["hadm_id"] = pd.to_numeric(vent_proc["hadm_id"], errors="coerce").astype("Int64")
 vent_proc["icd_version"] = pd.to_numeric(vent_proc["icd_version"], errors="coerce").astype("Int64")
@@ -7544,19 +7552,15 @@ FROM flags
 try:
     vent_chart = run_sql_bq(sql("vent_chart_sql"), {"hadms": hadm_list})
 except Exception as e:
-    print("WARNING: vent chart extraction failed; falling back to ICD-only vent timing.", e)
-    vent_chart = pd.DataFrame(columns=["hadm_id", "niv_chart_flag", "imv_chart_flag", "first_niv_time", "first_imv_time"])
+    raise RuntimeError("Legacy ventilation comparator extraction failed; timing uncertainty cannot be assessed.") from e
 ```
 
 ```{python}
 #| label: mimiciv-hypercap-ext-cohort-cell-016
 # Purpose: Derive respiratory support flags and timing fields for IMV/NIV exposure.
 
-# If your existing ICD-only result is called `vent`, rename for clarity:
-vent_proc = vent.copy()
-
-# Outer merge so we keep hadm_ids that appear in only one source
-vent_combined = vent_proc.merge(vent_chart, on="hadm_id", how="outer")
+# Keep the code-level vent_proc records for source verification.
+vent_combined = vent.merge(vent_chart, on="hadm_id", how="outer")
 
 # Fill missing with 0 before taking maxima
 for c in ["imv_flag","niv_flag","any_vent_flag","imv_chart_flag","niv_chart_flag"]:
@@ -7632,6 +7636,11 @@ df[IMV_SOURCE_RECORD_NO_TIME_COLUMN] = (
     .fillna(0)
     .astype("Int64")
 )
+
+verified_billing = vent_proc["icd_version"].eq(9) & vent_proc["code_norm"].isin(verified_billing_codes)
+billing_admissions = set(vent_proc.loc[verified_billing, "hadm_id"])
+billing_without_time = df["hadm_id"].isin(billing_admissions) & df["robust_imv_observed"].eq(0)
+df.loc[billing_without_time, IMV_SOURCE_RECORD_NO_TIME_COLUMN] = 1
 
 gas_positive_for_imv = (
     pd.to_numeric(df["pco2_threshold_any"], errors="coerce")
@@ -8439,7 +8448,7 @@ TARGET_RAW_FIELDS = {
         "first_abg_hypercap_time_0_24h","first_abg_hypercap_pco2_mmhg","first_abg_hypercap_source_branch","first_abg_hypercap_itemid",
         "first_vbg_hypercap_time_0_24h","first_vbg_hypercap_pco2_mmhg","first_vbg_hypercap_source_branch","first_vbg_hypercap_itemid",
         "first_other_hypercap_time_0_24h","first_other_hypercap_pco2_mmhg","first_other_hypercap_source_branch","first_other_hypercap_itemid",
-        "pco2_threshold_any",
+        "pco2_threshold_any", "pco2_threshold_50_55", "pco2_threshold_55_60",
         "pco2_threshold_0_24h",
         "max_pco2_0_6h","min_ph_0_6h","max_pco2_0_24h","min_ph_0_24h",
         "gas_source_unknown_rate","gas_source_other_rate",
@@ -11445,6 +11454,7 @@ for k in FLAGS:
 anchor = "ed_intime_first" if "ed_intime_first" in ed_df.columns else "ed_intime"
 
 qualifying_hadm_cols = [
+    *strict_threshold_cols,
     "hadm_id",
     "any_hypercap_icd",
     "pco2_threshold_any",
@@ -12494,6 +12504,7 @@ for scope_key, scope_label, scope_mask_raw in qualifying_ph_scope_specs:
             "paired_same_specimen_panel_n": int(status_counts.get("paired_same_specimen_panel", 0)),
             "paired_same_time_panel_n": int(status_counts.get("paired_same_time_panel", 0)),
             "qualifying_panel_missing_ph_n": int(status_counts.get("qualifying_panel_missing_ph", 0)),
+            "ambiguous_nearest_panel_n": int(status_counts.get("ambiguous_nearest_panel", 0)),
         }
     )
 
@@ -13212,7 +13223,7 @@ qa_summary = {
         globals().get(
             "poc_used_in_qualification_logic",
             bool(ICU_PCO2_ITEMIDS)
-            and "SELECT * FROM icu_pco2_clean" in str(SQL.get("co2_thresholds_sql", "")),
+            and "SELECT * FROM icu_pco2_base" in str(SQL.get("co2_thresholds_sql", "")),
         )
     ),
     "poc_qc_is_telemetry_only": bool(globals().get("poc_qc_is_telemetry_only", True)),
@@ -13587,6 +13598,21 @@ out_date = RUN_DATE
 cohort_qa_dir = WORK_DIR / "artifacts" / "qa" / "cohort"
 cohort_qa_dir.mkdir(parents=True, exist_ok=True)
 
+# The earlier ED-spine audit includes admissions removed by the final CC screen.
+gas_final = final_cc.loc[final_cc["pco2_threshold_any"].eq(1)]
+ph_audit = gas_final.groupby(
+    ["qualifying_source_branch", "qualifying_site", "imv_qualifying_gas_order"], dropna=False
+)["qualifying_ph"].agg(admissions="size", paired="count").reset_index()
+ph_audit["missing"] = ph_audit["admissions"] - ph_audit["paired"]
+ph_audit.to_csv(cohort_qa_dir / "qualifying_ph_final_source_audit.csv", index=False)
+
+billing_audit = vent_proc.merge(
+    final_cc[["hadm_id", "robust_imv_observed"]], on="hadm_id", validate="many_to_one"
+).drop_duplicates(["hadm_id", "icd_version", "code_norm"])
+billing_audit["verified_invasive_code"] = billing_audit["icd_version"].eq(9) & billing_audit["code_norm"].isin(verified_billing_codes)
+billing_audit.groupby(
+    ["icd_version", "code_norm", "verified_invasive_code", "robust_imv_observed"]
+).size().rename("admissions").to_csv(cohort_qa_dir / "imv_billing_source_audit.csv")
 imv_timing_required_columns = {
     "pco2_threshold_any",
     "enrollment_route",
@@ -13797,7 +13823,7 @@ for metric, mask, denominator, definition in (
         "robust_imv_evidence_with_missing_first_observed_time",
         source_record_no_time_mask,
         int(robust_imv_mask.sum() + source_record_no_time_mask.sum()),
-        "An official derived/procedure IMV source record is present but no reliable source timestamp is available; robust_imv_observed remains zero and gas-positive admissions are timing_indeterminate.",
+        "Verified derived, procedure-event or invasive billing evidence is present without a reliable source timestamp; robust_imv_observed remains zero and gas-positive admissions are timing_indeterminate.",
     ),
     (
         "legacy_imv_flag_without_robust_imv_evidence",
@@ -14918,7 +14944,7 @@ META = {
         "label": "Qualifying pH pairing status",
         "definition": "Aggregate-safe status describing whether pH was available on the qualifying pCO2 specimen or time-aligned panel.",
         "source": "Derived",
-        "derivation": "paired_same_specimen_panel, paired_same_time_panel, or qualifying_panel_missing_ph",
+        "derivation": "paired_same_specimen_panel, paired_same_time_panel, ambiguous_nearest_panel, or qualifying_panel_missing_ph",
         "units": "categorical",
     },
     "qualifying_threshold_mmhg": {

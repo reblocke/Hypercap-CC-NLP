@@ -147,6 +147,7 @@ except Exception:  # pragma: no cover - keeps notebook robust if hub internals c
 logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
 logging.getLogger("hf_xet").setLevel(logging.ERROR)
 
+from huggingface_hub import snapshot_download
 from sentence_transformers import SentenceTransformer, util
 
 # spaCy model loading is config-driven in the setup cell so behavior is explicit.
@@ -189,7 +190,7 @@ class ClassifierConfig:
     output_suffix: str = "_with_NLP"
     output_sheet_name: str = "with_NLP"
     model_name: str = "NeuML/bioclinical-modernbert-base-embeddings"
-    model_trust_remote_code: bool = True
+    model_revision: str = "048ad4491de0fb4e2695bfe4705da67caf4804b8"
     model_batch_size: int = 256
     segment_batch_size: int = 512
     scoring_method: str = "max"
@@ -204,7 +205,6 @@ class ClassifierConfig:
     empty_primary_policy: str = "blank"  # {"blank", "uncodable"}
     appendix_relpath: str = "Annotation/nhamcs_rvc_2022_appendixII_codes.csv"
     summary_relpath: str = "Annotation/nhamcs_rvc_2022_summary_by_top_level_17.csv"
-    hf_token_env_var: str = "HF_TOKEN"
     annotation_benchmark_mode_env_var: str = "CLASSIFIER_ANNOTATION_BENCHMARK_MODE"
     annotation_benchmark_path_env_var: str = "CLASSIFIER_ANNOTATION_BENCHMARK_PATH"
     annotation_benchmark_sheet_env_var: str = "CLASSIFIER_ANNOTATION_BENCHMARK_SHEET"
@@ -1601,15 +1601,14 @@ def dedup_prototypes(
 def build_prototype_resources(cfg: ClassifierConfig) -> dict[str, Any]:
     """Build model, prototype embeddings, scoring indices, and metadata."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    hf_token = os.getenv(cfg.hf_token_env_var, "").strip() or None
-    encoder = SentenceTransformer(
-        cfg.model_name,
-        device=device,
-        trust_remote_code=cfg.model_trust_remote_code,
-        token=hf_token,
-    )
-
     work_dir = Path(os.getenv(cfg.work_dir_env_var, Path.cwd())).expanduser().resolve()
+    snapshot = Path(snapshot_download(cfg.model_name, revision=cfg.model_revision, local_files_only=True))
+    expected = json.loads((work_dir / "specs/classifier_snapshot_sha256.json").read_text())
+    model_files_sha256 = {name: _sha256(snapshot / name) for name in expected}
+    if model_files_sha256 != expected:
+        raise ValueError("Cached classifier components differ from the frozen model/tokenizer snapshot.")
+    encoder = SentenceTransformer(str(snapshot), device=device, local_files_only=True, trust_remote_code=False)
+
     appendix_path = work_dir / cfg.appendix_relpath
     summary_path = work_dir / cfg.summary_relpath
 
@@ -1660,7 +1659,10 @@ def build_prototype_resources(cfg: ClassifierConfig) -> dict[str, Any]:
         "prototype_count_by_group": {code: len(code_to_proto_indices.get(code, [])) for code in PRECEDENCE_RVC},
         "appendix_rows_used": int(len(appendix_df)),
         "spacy_model": SPACY_MODEL_LABEL,
-        "hf_token_present": bool(hf_token),
+        "model_revision": cfg.model_revision,
+        "model_files_sha256": model_files_sha256,
+        "spacy_model_version": version("en-core-web-sm"),
+        "resource_sha256": {cfg.appendix_relpath: _sha256(appendix_path), cfg.summary_relpath: _sha256(summary_path)},
     }
 
     return {
@@ -2776,14 +2778,18 @@ def load_annotation_benchmark_frame(
     path: Path,
     *,
     cfg: ClassifierConfig,
-) -> tuple[pd.DataFrame, str]:
+) -> tuple[pd.DataFrame, str, str]:
     """Read and normalize the annotation workbook for direct classifier scoring."""
     sheet_name = os.getenv(
         cfg.annotation_benchmark_sheet_env_var,
         cfg.annotation_benchmark_default_sheet,
     ).strip() or cfg.annotation_benchmark_default_sheet
-    frame = pd.read_excel(path, sheet_name=sheet_name, engine="openpyxl")
+    frame, source_sha256 = read_excel_with_sha256(path, sheet_name=sheet_name)
     frame.columns = frame.columns.str.strip()
+    keys = pd.to_numeric(frame["hadm_id"], errors="raise").astype("Int64")
+    if keys.isna().any() or keys.duplicated().any():
+        raise ValueError("The direct benchmark requires unique nonmissing admission identifiers.")
+    frame["hadm_id"] = keys
     frame = assign_annotation_row_id(frame)
 
     explicit_cc_column = os.getenv(cfg.annotation_benchmark_cc_column_env_var, "").strip()
@@ -2796,7 +2802,7 @@ def load_annotation_benchmark_frame(
         cc_col = explicit_cc_column
     else:
         cc_col = get_cc_column(frame)
-    return frame, cc_col
+    return frame, cc_col, source_sha256
 
 
 def ensure_required_columns(
@@ -3988,7 +3994,7 @@ print("Model metadata:")
 print(f"- model_name: {metadata['model_name']}")
 print(f"- device: {metadata['device']}")
 print(f"- spacy_model: {metadata['spacy_model']}")
-print(f"- hf_token_present: {metadata['hf_token_present']}")
+print(f"- model_revision: {cfg.model_revision}")
 print(f"- appendix_rows_used: {metadata['appendix_rows_used']}")
 print(f"- total_prototypes: {metadata['prototype_total']}")
 print("- prototype_count_by_group:")
@@ -4342,12 +4348,12 @@ elif not annotation_benchmark_path.exists():
         )
     print(message)
 else:
-    annotation_source_df, annotation_cc_column = load_annotation_benchmark_frame(
+    annotation_source_df, annotation_cc_column, annotation_sha256 = load_annotation_benchmark_frame(
         annotation_benchmark_path,
         cfg=cfg,
     )
     annotation_benchmark_status["chief_complaint_column"] = annotation_cc_column
-    annotation_scoring_df = annotation_source_df[["annotation_row_id", annotation_cc_column]].copy()
+    annotation_scoring_df = annotation_source_df[["annotation_row_id", "hadm_id", annotation_cc_column]].copy()
     annotation_scoring_df = annotate_cc_missingness(
         annotation_scoring_df,
         cc_column=annotation_cc_column,
@@ -4401,7 +4407,7 @@ else:
     )
     annotation_output_path = canonical_output_path.parent / cfg.annotation_benchmark_output_filename
     annotation_export_keep_columns = [
-        "annotation_row_id",
+        "annotation_row_id", "hadm_id",
         annotation_cc_column,
         "chief_complaint_raw",
         "cc_missing_reason",
@@ -4429,6 +4435,10 @@ else:
         {
             "status": "written",
             "output_path": str(annotation_output_path),
+            "source_sha256": annotation_sha256,
+            "output_sha256": _sha256(annotation_output_path),
+            "visit_sha256": _sha256(annotation_sidecars["visit_path"]),
+            "segment_sha256": _sha256(annotation_sidecars["segment_path"]),
             "visit_candidate_scores_path": str(annotation_sidecars["visit_path"]),
             "segment_candidate_scores_path": str(annotation_sidecars["segment_path"]),
             "rows": int(len(annotation_export)),
@@ -4534,7 +4544,9 @@ classifier_supplement_tables_path = results_dir / "NLP_Classifier_Supplement_Tab
 classifier_config_supplement = pd.DataFrame(
     [
         {"parameter": "model_name", "value": cfg.model_name},
-        {"parameter": "model_trust_remote_code", "value": cfg.model_trust_remote_code},
+        {"parameter": "model_revision", "value": cfg.model_revision},
+        {"parameter": "model_trust_remote_code", "value": False},
+        {"parameter": "spacy_model_version", "value": metadata["spacy_model_version"]},
         {"parameter": "spacy_model", "value": metadata.get("spacy_model")},
         {"parameter": "device", "value": metadata.get("device")},
         {"parameter": "scoring_method", "value": cfg.scoring_method},
@@ -4658,6 +4670,7 @@ stage_manifest["inputs"] = {
 }
 stage_manifest["model_metadata"] = {
     "model_name": metadata.get("model_name"),
+    **{key: metadata[key] for key in ("model_revision", "model_files_sha256", "spacy_model_version", "resource_sha256")},
     "spacy_model": metadata.get("spacy_model"),
     "device": metadata.get("device"),
     "appendix_rows_used": metadata.get("appendix_rows_used"),

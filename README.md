@@ -232,8 +232,7 @@ The `v0.1.1` release refreshes metadata for the verified ATS abstract while pres
 | Rater benchmark supplement tables | `Rater Agreement Analysis.qmd` | `Rater_Benchmark_Supplement_Tables.xlsx` (private source) |
 
 Review the [exhibit and claim mapping](docs/MANUSCRIPT_MAPPING.md) before
-using outputs for submission. It identifies the historical results carried
-forward pending scientific correction in Ticket 02.
+using outputs for submission. It identifies the affected exhibits and the sources used to verify the corrected results.
 
 ## Quality Checks
 

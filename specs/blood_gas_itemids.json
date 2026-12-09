@@ -1,5 +1,5 @@
 {
-  "version": "2026-02-20.1",
+  "version": "2026-12-09.1",
   "lab": {
     "pco2_itemids": [
       50818
@@ -71,6 +71,8 @@
       220274,
       223830
     ],
+    "ph_abg_itemids": [223830],
+    "ph_vbg_itemids": [220274],
     "hco3_itemids": [],
     "specimen_type_itemids": [],
     "allow_pattern_fallback": false,

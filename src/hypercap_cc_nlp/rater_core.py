@@ -230,37 +230,29 @@ def assign_annotation_row_id(
 
 
 def build_annotation_direct_join(
-    df_r3: pd.DataFrame,
-    df_nlp: pd.DataFrame,
-    *,
-    id_col: str = "annotation_row_id",
+    df_r3: pd.DataFrame, df_nlp: pd.DataFrame,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
-    """Join adjudicated labels to direct annotation NLP output by row id."""
-    ensure_required_columns(df_r3, [id_col], context="direct annotation R3 source")
-    ensure_required_columns(df_nlp, [id_col], context="direct annotation NLP source")
-    normalized_r3 = normalize_join_keys(df_r3, [id_col])
-    normalized_nlp = normalize_join_keys(df_nlp, [id_col])
-    _validate_unique_keys(normalized_r3, [id_col], context="direct annotation R3 source")
-    _validate_unique_keys(normalized_nlp, [id_col], context="direct annotation NLP source")
-
-    matched = normalized_r3.merge(normalized_nlp, on=[id_col], how="inner")
-    _validate_unique_keys(matched, [id_col], context="direct annotation joined output")
-    unmatched_adjudicated = _anti_join_keys(normalized_r3, normalized_nlp, [id_col])
-    unmatched_nlp = _anti_join_keys(normalized_nlp, normalized_r3, [id_col])
-
-    r3_rows = int(len(normalized_r3))
-    nlp_rows = int(len(normalized_nlp))
-    matched_rows = int(len(matched))
-    if matched_rows == 0:
-        raise ValueError(
-            "Direct annotation benchmark join produced zero matched rows. "
-            "Check annotation_row_id creation in classifier and rater notebooks."
-        )
-
+    """Align complete private admission keys, in adjudication order, before resampling."""
+    id_col = "hadm_id"
+    reference = normalize_join_keys(df_r3, [id_col])
+    predicted = normalize_join_keys(df_nlp, [id_col])
+    for frame in (reference, predicted):
+        if frame.empty or frame[id_col].isna().any():
+            raise ValueError("Direct annotation benchmark requires nonmissing admission keys.")
+        _validate_unique_keys(frame, [id_col], context="direct annotation benchmark")
+    unmatched_adjudicated = _anti_join_keys(reference, predicted, [id_col])
+    unmatched_nlp = _anti_join_keys(predicted, reference, [id_col])
+    if not unmatched_adjudicated.empty or not unmatched_nlp.empty:
+        raise ValueError("Direct annotation reference and prediction admission sets differ.")
+    matched = reference.merge(predicted, on=id_col, how="left", sort=False, validate="one_to_one",
+                              suffixes=("", "_predicted"))
+    if not matched["annotation_row_id"].equals(matched.pop("annotation_row_id_predicted")):
+        raise ValueError("Direct annotation source row and admission identity disagree.")
+    r3_rows, nlp_rows, matched_rows = len(reference), len(predicted), len(matched)
     audit = {
         "benchmark_source": "annotation_direct",
         "key_columns": [id_col],
-        "key_strategy": "annotation_row_id",
+        "key_strategy": "hadm_id",
         "r3_rows": r3_rows,
         "nlp_rows": nlp_rows,
         "matched_rows": matched_rows,
@@ -273,12 +265,8 @@ def build_annotation_direct_join(
             float(len(unmatched_adjudicated) / r3_rows) if r3_rows else None
         ),
         "unmatched_rate_vs_nlp": float(len(unmatched_nlp) / nlp_rows) if nlp_rows else None,
-        "join_interpretation": (
-            "direct_annotation_fully_covered"
-            if matched_rows == r3_rows
-            else "direct_annotation_partial_coverage"
-        ),
-        "severity": "info" if matched_rows == r3_rows else "warning",
+        "join_interpretation": "direct_annotation_fully_covered",
+        "severity": "info",
     }
     return matched, unmatched_adjudicated, unmatched_nlp, audit
 
@@ -316,7 +304,7 @@ def per_category_prf(
     n = len(gold_sets)
     for category in categories:
         tp = fp = fn = tn = 0
-        for gold, pred in zip(gold_sets, pred_sets):
+        for gold, pred in zip(gold_sets, pred_sets, strict=True):
             gold_has = category in gold
             pred_has = category in pred
             if gold_has and pred_has:
@@ -329,7 +317,8 @@ def per_category_prf(
                 tn += 1
         precision = tp / (tp + fp) if (tp + fp) else np.nan
         recall = tp / (tp + fn) if (tp + fn) else np.nan
-        f1 = 2 * precision * recall / (precision + recall) if precision + recall > 0 else np.nan
+        f1_denominator = 2 * tp + fp + fn
+        f1 = 2 * tp / f1_denominator if f1_denominator else np.nan
         rows.append(
             {
                 "category_code": category,
@@ -375,7 +364,7 @@ def bootstrap_per_category_prf_cis(
     n = len(gold_sets)
     if n == 0:
         return pd.DataFrame(
-            columns=["category_code", "metric", "estimate", "ci_low", "ci_high", "n_boot", "seed"]
+            columns=["category_code", "metric", "estimate", "ci_low", "ci_high", "n_boot", "defined_draws", "seed"]
         )
 
     estimates = per_category_prf(gold_sets, pred_sets, categories).set_index("category_code")
@@ -408,6 +397,7 @@ def bootstrap_per_category_prf_cis(
                     "ci_low": ci_low,
                     "ci_high": ci_high,
                     "n_boot": n_boot,
+                    "defined_draws": int(np.isfinite(samples[(category, metric)]).sum()),
                     "seed": seed,
                 }
             )
@@ -428,7 +418,7 @@ def bootstrap_set_agreement_cis(
     if n_boot <= 0:
         raise ValueError("n_boot must be positive")
     n = len(gold_sets)
-    classes = [agreement_class(gold, pred) for gold, pred in zip(gold_sets, pred_sets)]
+    classes = [agreement_class(gold, pred) for gold, pred in zip(gold_sets, pred_sets, strict=True)]
     if n == 0:
         return pd.DataFrame(columns=["metric", "estimate", "ci_low", "ci_high", "n_boot", "seed"])
     rng = np.random.default_rng(seed)
@@ -475,7 +465,7 @@ def multilabel_confusion_matrix(
     labels = [*categories, none_label]
     matrix = pd.DataFrame(0, index=labels, columns=labels, dtype=int)
     category_set = set(categories)
-    for gold, pred in zip(gold_sets, pred_sets):
+    for gold, pred in zip(gold_sets, pred_sets, strict=True):
         gold_labels = sorted(set(gold) & category_set) or [none_label]
         pred_labels = sorted(set(pred) & category_set) or [none_label]
         for gold_label in gold_labels:

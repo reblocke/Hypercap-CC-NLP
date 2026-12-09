@@ -93,7 +93,6 @@ HELPER_FUNCTIONS = [
     "_administrative_only_rfv_mask",
     "build_administrative_exclusion_sensitivity",
     "build_gas_source_sensitivity_summary",
-    "_any_numeric_candidate_ge",
     "source_specific_pco2_threshold_mask",
     "build_pco2_threshold_sensitivity_summary",
     "build_analytic_cohort_threshold_sensitivity_summary",
@@ -840,6 +839,8 @@ def test_sensitivity_summaries_are_aggregate_and_source_aware() -> None:
             "subject_id": [1, 2, 3, 4],
             "any_hypercap_icd": [1, 0, 0, 1],
             "pco2_threshold_any": [0, 1, 1, 1],
+            "pco2_threshold_50_55": [0, 1, 0, 1],
+            "pco2_threshold_55_60": [0, 0, 0, 1],
             "dt_qualifying_hypercapnia_hours": [np.nan, 5.0, 30.0, 20.0],
             "qualifying_ph": [np.nan, 7.20, 7.40, 7.40],
             "first_hco3": [np.nan, 30.0, 24.0, 35.0],
@@ -913,7 +914,9 @@ def test_pco2_threshold_sensitivity_uses_overlapping_source_specific_evidence() 
             "qualifying_site_group": ["ABG", "VBG", "UNKNOWN"],
             "first_abg_hypercap_pco2_mmhg": [49.0, np.nan, np.nan],
             "first_vbg_hypercap_pco2_mmhg": [56.0, 52.0, np.nan],
-            "first_other_pco2": [np.nan, 58.0, np.nan],
+            "first_other_pco2": [np.nan, 52.0, np.nan],
+            "pco2_threshold_50_55": [1, 1, 0],
+            "pco2_threshold_55_60": [1, 0, 0],
             "unknown_hypercap_threshold": [0, 1, 0],
             "has_group_respiratory": [1, 0, 1],
         }
@@ -931,13 +934,18 @@ def test_pco2_threshold_sensitivity_uses_overlapping_source_specific_evidence() 
     assert threshold_summary.loc["ABG>=50 VBG>=55 UNKNOWN>=55", "N_retained"] == 2
     assert (
         threshold_summary.loc["ABG>=50 VBG>=55 UNKNOWN>=55", "pco2_evidence_rule"]
-        == "source-specific exported PCO2 evidence"
+        == "Any eligible source-specific gas through discharge"
     )
 
     analytic_summary = build_analytic_cohort_threshold_sensitivity_summary(df).set_index(
         "threshold_sensitivity"
     )
     assert analytic_summary.loc["ABG>=50 VBG>=55 UNKNOWN>=55", "N_retained"] == 3
+    assert analytic_summary.loc["ABG>=55 VBG>=60 UNKNOWN>=60", "N_retained"] == 2
+    assert analytic_summary.loc["Exclude any UNKNOWN-source gas evidence", "N_retained"] == 2
+    for bad in (df.drop(columns="pco2_threshold_50_55"), df.assign(pco2_threshold_55_60=[1, 1, 1])):
+        with pytest.raises((ValueError, KeyError)):
+            build_analytic_cohort_threshold_sensitivity_summary(bad)
 
 
 def test_administrative_only_mask_handles_grouped_and_canonical_indicators() -> None:
@@ -1184,7 +1192,7 @@ def imv_source_provenance_path(tmp_path: Path) -> Path:
     return path
 
 
-def test_imv_timing_analysis_partition_prevalence_and_paired_sensitivity() -> None:
+def test_imv_timing_analysis_partition_prevalence_and_paired_sensitivity(imv_source_provenance_path) -> None:
     frame = _synthetic_imv_timing_frame()
     contract = validate_imv_timing_analysis_contract(
         frame, source_provenance=_synthetic_imv_source_provenance()
@@ -1195,12 +1203,19 @@ def test_imv_timing_analysis_partition_prevalence_and_paired_sensitivity() -> No
     assert contract["gas_strata_reconciled_admissions"] == 8
     assert contract["no_prior_observed_imv_admissions"] == 4
 
+    frame, _ = _run_analysis_timestamp_preparation(frame, source_provenance_path=imv_source_provenance_path)
+    expected_presence = frame.robust_imv_observed.eq(1) | HELPERS["validate_imv_source_provenance"](
+        frame, _synthetic_imv_source_provenance()
+    )
+    assert frame.documented_imv.eq(expected_presence).all()
     gas_frame = prepare_imv_timing_gas_positive_frame(frame)
     group_yield = build_imv_timing_group_yield(gas_frame)
     assert group_yield["admissions"].tolist() == [2, 2, 2, 2]
     assert group_yield["admissions"].sum() == len(gas_frame)
     characteristics = build_imv_timing_group_characteristics(gas_frame)
     assert characteristics["admissions"].tolist() == [2, 2, 2, 2]
+    assert characteristics["documented_imv_n"].sum() == int(gas_frame.documented_imv.sum())
+    assert "legacy_manuscript_imv_n" not in characteristics
 
     grouped_prevalence = summarize_imv_timing_rfv_prevalence(
         gas_frame,
@@ -1321,7 +1336,7 @@ def _resign_synthetic_provenance(payload: dict[str, Any]) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("schema_version", 2, "schema version"),
+        ("schema_version", 99, "schema version"),
         ("schema_version", True, "schema version"),
         ("admission_count", 8, "admission count"),
         ("source_projection_columns", [], "source projection"),
