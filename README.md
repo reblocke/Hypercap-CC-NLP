@@ -106,8 +106,42 @@ numeric-claims check and private-only audit routes.
 
 ### Restricted Rendering Prerequisites
 
-An authorized classifier/pipeline run also requires the locked spaCy English
-model to load. The optional chart-review target runs `r-packages`, which can
+An authorized classifier run uses the locked spaCy English model and a local
+Hugging Face snapshot. From the repository root, use the classifier's Python
+environment and Hub cache to provision the pinned model and tokenizer on a
+network-enabled host. This checks all nine files against the tracked hashes.
+
+```bash
+uv run python - <<'PY'
+import hashlib
+import json
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+expected = json.loads(Path("specs/classifier_snapshot_sha256.json").read_text())
+snapshot = Path(snapshot_download(
+    "NeuML/bioclinical-modernbert-base-embeddings",
+    revision="048ad4491de0fb4e2695bfe4705da67caf4804b8",
+    allow_patterns=list(expected),
+))
+for name, digest in expected.items():
+    with (snapshot / name).open("rb") as component:
+        if hashlib.file_digest(component, "sha256").hexdigest() != digest:
+            raise ValueError(f"Classifier snapshot checksum mismatch: {name}")
+print(f"Verified {len(expected)} model and tokenizer files at {snapshot.name}")
+PY
+```
+
+For an offline render host, transfer the provisioned
+`models--NeuML--bioclinical-modernbert-base-embeddings` directory into its
+Hugging Face Hub cache through an approved route. Copy both `snapshots/` and
+`blobs/`, preserving their relative symlinks. The default cache is
+`~/.cache/huggingface/hub/`; use the same `HF_HUB_CACHE` or `HF_HOME`
+setting for setup and rendering if configured. Run the block on the destination
+with `HF_HUB_OFFLINE=1` and keep that setting for the render. The classifier
+verifies the hashes again and loads the model locally with remote code disabled.
+
+The optional chart-review target runs `r-packages`, which can
 install or change local R packages. The analysis notebook runs in Python.
 Quarto and TinyTeX are required for PDF rendering; TinyTeX installation changes
 the local toolchain. These are restricted-rendering setup steps, not public
@@ -262,14 +296,18 @@ For a full private audit, set `ACCEPTED_SNAPSHOT_ROOT` to the preserved
 August snapshot and `RESULTS_DATE` to a new, unused date in a separate
 authorized checkout. The snapshot must contain its original `Results/2026-08-25/`
 and `artifacts/qa/` trees, including the sealed acceptance audit. Confirm
-backup and ownership of the writable checkout’s canonical handoffs before running:
+backup and ownership of the writable checkout’s canonical handoffs before running.
+Set `WORK_DIR` to that checkout or omit it from both the environment and its
+`.env`. Use independently writable copies of the handoffs and QA directories.
+For this target, `RESULTS_DIR` must resolve to the checkout’s `Results/$RESULTS_DATE`:
 
 ```bash
 make quarto-pipeline-audit ACCEPTED_SNAPSHOT_ROOT="$ACCEPTED_SNAPSHOT_ROOT" RESULTS_DATE="$RESULTS_DATE"
 ```
 
-The target runs lint and tests, then checks the August ledger against the
-snapshot before rendering all four stages in the writable checkout. The stage
+The target verifies the write destinations, runs lint and tests in the writable
+checkout, and checks the August ledger against the preserved snapshot. It
+then renders all four stages in the writable checkout. The stage
 audit checks the newly generated manuscript outputs and writes its findings
 under `debug/pipeline_audit/`. To inspect historical numbers alone, use
 `make numbers-check-live RESULTS_DIR="$ACCEPTED_SNAPSHOT_ROOT/Results/2026-08-25" NUMERIC_QA_DIR="$ACCEPTED_SNAPSHOT_ROOT/artifacts/qa"`.

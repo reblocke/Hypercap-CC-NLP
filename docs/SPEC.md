@@ -31,7 +31,7 @@ Stage ownership is fixed to those notebooks. `make quarto-reyan-figures` remains
 | `Hypercap CC NLP Analysis.qmd` | `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx` unless overridden by `ANALYSIS_INPUT_FILENAME`, plus its matching required private `MIMICIV IMV source provenance.json`, cohort QA, and the classifier and rater methods workbooks for Appendix 1 | Figures, tables, PDFs, submission bundle, and analysis exports under `Results/YYYY-MM-DD/`; QA checks under `artifacts/qa/analysis/` |
 | `Chart Review Sample Calc.qmd` | Local R package environment plus notebook inputs | `Results/YYYY-MM-DD/Chart Review Sample Calc.html` and `Results/YYYY-MM-DD/Chart Review Sample Calc_files/` |
 
-Pipeline order is `cohort -> classifier -> rater -> analysis`. The analysis stage's statistical estimates come from the canonical NLP workbook. The committed `analysis_manifest.yml` freezes definition-only manuscript rules including the admission-level unit of analysis, RFV taxonomy, gas thresholds, timing windows, pH/HCO3 bands, and sensitivity definitions. The clean submission bundle copies selected publication-facing assets into `Results/YYYY-MM-DD/submission_assets/` and writes `submission_assets_manifest.csv`. Complete submission packaging requires both upstream methods workbooks. An analysis-only replay uses verified copies under the selected results date.
+Pipeline order is `cohort -> classifier -> rater -> analysis`. The analysis stage's statistical estimates come from the canonical NLP workbook. The committed `analysis_manifest.yml` freezes definition-only manuscript rules including the admission-level unit of analysis, RFV taxonomy, gas thresholds, timing windows, pH/HCO3 bands, and sensitivity definitions. The clean submission bundle copies selected publication-facing assets into `Results/YYYY-MM-DD/submission_assets/` and writes `submission_assets_manifest.csv`. Complete submission packaging requires both upstream methods workbooks. An analysis-only replay uses verified copies under the selected results date. A missing source or failed aggregate validation stops publication and preserves any previously valid bundle.
 
 Manual annotation workbook curation remains private and independent. The public `Annotation/` directory contains only classifier resource CSVs and the example resource manifest.
 
@@ -52,7 +52,7 @@ Generated outputs are local/private by default:
 - private handoff workbooks: `MIMIC tabular data/MIMICIV all with CC.xlsx` and `MIMIC tabular data/MIMICIV all with CC_with_NLP.xlsx`
 - required private IMV source-evidence sidecar: `MIMIC tabular data/MIMICIV IMV source provenance.json` and a dated copy under `prior runs/`; never a submission asset
 - optional private direct annotation benchmark outputs: `MIMIC tabular data/annotation_benchmark_with_NLP.xlsx`, `annotation_visit_candidate_scores.csv`, and `annotation_segment_candidate_scores.csv`
-- the full rater methods workbook is private. The submission appendix selects aggregate benchmark sheets. Visit-level examples, including redacted disagreement rows, stay outside the bundle.
+- the full rater methods workbook is private. The submission appendix selects aggregate sheets using the chosen `benchmark_source` in the workbook’s `matched_denominators` sheet. The direct benchmark includes paired prevalence discrepancy. The cohort-overlap benchmark reports aggregate agreement and denominators, including when selected by `auto`. Visit-level examples, including redacted disagreement rows, stay outside the bundle.
 
 Submission-facing aggregate outputs must not include `subject_id`, `hadm_id`, `ed_stay_id`, raw chief complaint text, or other row-level MIMIC data. Private row-level audit files, when generated for local review, are allowed only under ignored output locations and must not be included in `submission_assets/`.
 
@@ -407,7 +407,7 @@ the ledger. For an external preserved snapshot, set `RESULTS_DIR` to its
 `Results/2026-08-25` directory and `NUMERIC_QA_DIR` to its `artifacts/qa`.
 The combined `quarto-pipeline-audit` requires `ACCEPTED_SNAPSHOT_ROOT` and
 checks this historical evidence before rendering into a separate working
-checkout with an unused `RESULTS_DATE`.
+checkout with an unused `RESULTS_DATE`. Both the Make target and the standalone audit runner require physically separate checkout and snapshot trees. The effective `WORK_DIR` must match the checkout, and every stage uses that checkout’s `Results/<date>`.
 
 Manuscript/preprint files, dated decision history, prior Results directories,
 prior-run manifests, and sealed acceptance evidence are excluded from replacement.

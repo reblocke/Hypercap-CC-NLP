@@ -74,6 +74,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 from datetime import datetime, timezone
 from io import BytesIO
@@ -4648,11 +4649,7 @@ def write_figure_manifest(denominator_map: dict[str, int]) -> Path:
 
 SUBMISSION_ASSET_DIRNAME = "submission_assets"
 SUBMISSION_ASSET_MANIFEST_FILENAME = "submission_assets_manifest.csv"
-SUBMISSION_OPTIONAL_MISSING_FILENAME = "submission_asset_optional_missing.csv"
-# Select the submission sheets explicitly from workbooks with private or provisional material.
-SUBMISSION_OPTIONAL_UPSTREAM_FILENAMES = frozenset({
-    "NLP_Classifier_Supplement_Tables.xlsx", "Rater_Benchmark_Supplement_Tables.xlsx",
-})
+# Select only aggregate submission sheets from the private source workbooks.
 SUBMISSION_SHEETS = {
     "Sensitivity_Analysis_Suite.xlsx": (
         "Denominator_Audit", "Gas_Source", "Administrative_Exclusion", "PCO2_Thresholds", "Analytic_Cohort_Thresholds",
@@ -4664,7 +4661,7 @@ SUBMISSION_SHEETS = {
     "Rater_Benchmark_Supplement_Tables.xlsx": (
         "grouped_mapping", "matched_denominators", "headline_metrics", "set_agreement_ci",
         "per_category_metrics", "per_category_ci", "confusion_canonical", "confusion_grouped",
-        "grouped_confusion_key", "benchmark_notes", "prevalence_discrepancy",
+        "grouped_confusion_key", "benchmark_notes",
     ),
 }
 SUBMISSION_SOURCE_NOTEBOOK = "Hypercap CC NLP Analysis.qmd"
@@ -4734,7 +4731,6 @@ def submission_asset_spec(
     source_data_file: str = SUBMISSION_CANONICAL_SOURCE_DATA_FILE,
     include_in_submission: bool = True,
     conversion: str = "",
-    required_asset: bool = True,
     producer_stage: str = "analysis",
 ) -> dict[str, object]:
     """Create one submission-bundle asset contract row."""
@@ -4751,7 +4747,7 @@ def submission_asset_spec(
         "include_in_submission": "TRUE" if include_in_submission else "FALSE",
         "asset_type": asset_type,
         "conversion": conversion,
-        "required_asset": required_asset,
+        "required_asset": True,
         "producer_stage": producer_stage,
     }
 
@@ -4834,7 +4830,7 @@ def build_submission_asset_allowlist() -> list[dict[str, object]]:
                 "Adjudicated benchmark denominators, agreement, class-specific F1, paired NLP-minus-human prevalence discrepancies and defined bootstrap draws."
             ),
             source_data_file=filename, asset_type="methods_tables", conversion="selected_sheets",
-            required_asset=False, producer_stage=producer,
+            producer_stage=producer,
         )
         spec["source_notebook"] = notebook
         rows.append(spec)
@@ -4844,7 +4840,6 @@ def build_submission_asset_allowlist() -> list[dict[str, object]]:
 def validate_submission_asset_bundle(
     bundle_dir: Path,
     manifest_df: pd.DataFrame,
-    missing_optional_df: pd.DataFrame | None = None,
 ) -> None:
     """Validate that the submission bundle contains only clean allowlisted assets."""
 
@@ -4874,7 +4869,7 @@ def validate_submission_asset_bundle(
         )
 
     required_files = {
-        spec["file_name"] for spec in build_submission_asset_allowlist() if spec["required_asset"]
+        spec["file_name"] for spec in build_submission_asset_allowlist()
     }
     missing_required_files = sorted(required_files.difference(expected_files))
     if missing_required_files:
@@ -4911,32 +4906,37 @@ def validate_submission_asset_bundle(
     if blank_required_fields:
         raise ValueError(f"Included submission assets have blank required fields: {blank_required_fields}")
 
-    if missing_optional_df is None:
-        return
 
-    optional_required_columns = {"source_filename", "producer_stage", "expected_results_dir", "reason"}
-    missing_optional_columns = sorted(optional_required_columns.difference(missing_optional_df.columns))
-    if missing_optional_columns:
-        raise ValueError(f"Optional-missing asset audit missing columns: {missing_optional_columns}")
-    if missing_optional_df.empty:
-        return
+def validation_appendix_source(workbook) -> str:
+    """Identify the selected benchmark from the same workbook being copied."""
+    if "matched_denominators" not in workbook.sheetnames:
+        raise ValueError("Missing benchmark_source metadata in matched_denominators.")
+    rows = iter(workbook["matched_denominators"].values)
+    header = next(rows, ())
+    if header.count("metric") != 1 or header.count("value") != 1:
+        raise ValueError("Invalid benchmark_source metadata header in matched_denominators.")
+    metric_column, value_column = header.index("metric"), header.index("value")
+    modes = {"benchmark_source": [], "benchmark_source_requested": []}
+    for row in rows:
+        metric = row[metric_column]
+        if metric in modes:
+            modes[metric].append(row[value_column])
+    selected = modes["benchmark_source"]
+    if len(selected) != 1 or selected[0] not in {"annotation_direct", "cohort_overlap"}:
+        raise ValueError("Expected one selected benchmark_source of annotation_direct or cohort_overlap.")
+    source = selected[0]
+    requested = modes["benchmark_source_requested"]
+    if requested and requested not in ([source], ["auto"]):
+        raise ValueError("Selected benchmark_source disagrees with benchmark_source_requested.")
+    if ("prevalence_discrepancy" in workbook.sheetnames) != (source == "annotation_direct"):
+        raise ValueError(f"Sheet prevalence_discrepancy is inconsistent with benchmark_source={source}.")
+    return source
 
-    missing_optional_sources = set(missing_optional_df["source_filename"].astype(str))
-    undeclared_optional_assets = sorted(missing_optional_sources.difference(SUBMISSION_OPTIONAL_UPSTREAM_FILENAMES))
-    if undeclared_optional_assets:
-        raise AssertionError(f"Missing optional submission assets are not declared upstream assets: {undeclared_optional_assets}")
-    copied_and_missing = sorted(missing_optional_sources.intersection(set(manifest_df["source_filename"].astype(str))))
-    if copied_and_missing:
-        raise AssertionError(f"Submission assets cannot be both copied and missing: {copied_and_missing}")
-    unexpected_reasons = sorted(
-        set(missing_optional_df["reason"].astype(str)).difference({"optional_upstream_asset_missing"})
-    )
-    if unexpected_reasons:
-        raise ValueError(f"Optional-missing asset audit has unsupported reasons: {unexpected_reasons}")
 
-
-def copy_aggregate_sheets(source_path: Path, destination_path: Path, sheet_names: Iterable[str]) -> None:
-    """Write only the selected aggregate cell values into a fresh workbook."""
+def copy_aggregate_sheets(
+    source_path: Path, destination_path: Path, sheet_names: Iterable[str], *, validation_appendix: bool = False,
+) -> str | None:
+    """Copy allowlisted aggregate values and return the selected benchmark for a validation appendix."""
     from openpyxl import Workbook
 
     restricted = {
@@ -4948,6 +4948,9 @@ def copy_aggregate_sheets(source_path: Path, destination_path: Path, sheet_names
     output = Workbook()
     output.remove(output.active)
     try:
+        benchmark_source = validation_appendix_source(source) if validation_appendix else None
+        if benchmark_source == "annotation_direct":
+            sheet_names = (*sheet_names, "prevalence_discrepancy")
         for name in sheet_names:
             rows = iter(source[name].values)
             header = next(rows)
@@ -4958,6 +4961,7 @@ def copy_aggregate_sheets(source_path: Path, destination_path: Path, sheet_names
             for row in rows:
                 target.append(row)
         output.save(destination_path)
+        return benchmark_source
     finally:
         source.close()
         output.close()
@@ -4965,16 +4969,19 @@ def copy_aggregate_sheets(source_path: Path, destination_path: Path, sheet_names
 
 def build_submission_asset_bundle(
     output_dir: Path = OUTPUT_DIR,
-) -> tuple[Path, Path, pd.DataFrame, Path | None, pd.DataFrame]:
+) -> tuple[Path, Path, pd.DataFrame]:
     """Copy the clean manuscript/supplement submission asset allowlist into one directory."""
 
-    def _copy_submission_asset(source_path: Path, destination_path: Path, conversion: str) -> None:
+    def _copy_submission_asset(source_path: Path, destination_path: Path, spec: dict) -> str | None:
+        conversion = spec["conversion"]
         if conversion == "":
             shutil.copy2(source_path, destination_path)
             return
         if conversion == "selected_sheets":
-            copy_aggregate_sheets(source_path, destination_path, SUBMISSION_SHEETS[source_path.name])
-            return
+            return copy_aggregate_sheets(
+                source_path, destination_path, SUBMISSION_SHEETS[source_path.name],
+                validation_appendix=spec["producer_stage"] == "rater",
+            )
         if conversion != "pdf_to_png":
             raise ValueError(f"Unsupported submission asset conversion: {conversion}")
         if source_path.suffix.lower() != ".pdf" or destination_path.suffix.lower() != ".png":
@@ -5001,69 +5008,52 @@ def build_submission_asset_bundle(
         if not destination_path.exists():
             raise FileNotFoundError(f"PDF-to-PNG conversion did not create expected file: {destination_path}")
 
+    allowlist = build_submission_asset_allowlist()
+    source_files = {spec["source_filename"] for spec in allowlist}
+    missing = sorted(name for name in source_files if not (output_dir / name).is_file())
+    if missing:
+        raise FileNotFoundError("Missing required submission assets in the dated results: " + ", ".join(missing))
+
     bundle_dir = output_dir / SUBMISSION_ASSET_DIRNAME
-    if bundle_dir.exists() and not bundle_dir.is_dir():
-        raise NotADirectoryError(f"Expected submission asset directory, found file: {bundle_dir}")
-    if bundle_dir.exists():
-        shutil.rmtree(bundle_dir)
-    bundle_dir.mkdir(parents=True, exist_ok=True)
+    if bundle_dir.is_symlink() or (bundle_dir.exists() and not bundle_dir.is_dir()):
+        raise ValueError(f"Expected a local submission asset directory: {bundle_dir}")
 
-    rows = []
-    missing_optional_rows = []
-    for spec in build_submission_asset_allowlist():
-        source_filename = str(spec["source_filename"])
-        source_path = output_dir / source_filename
-        if not source_path.exists():
-            if bool(spec.get("required_asset", True)):
-                raise FileNotFoundError(f"Missing required allowlisted submission asset: {source_path}")
-            if source_filename not in SUBMISSION_OPTIONAL_UPSTREAM_FILENAMES:
-                raise FileNotFoundError(f"Missing undeclared optional submission asset: {source_path}")
-            missing_optional_rows.append(
-                {
-                    "source_filename": source_filename,
-                    "producer_stage": str(spec.get("producer_stage", "")),
-                    "expected_results_dir": display_path(output_dir),
-                    "reason": "optional_upstream_asset_missing",
-                }
-            )
-            continue
-        destination_path = bundle_dir / str(spec["file_name"])
-        if destination_path.exists():
-            raise FileExistsError(f"Duplicate submission asset destination: {destination_path.name}")
-        _copy_submission_asset(
-            source_path,
-            destination_path,
-            str(spec.get("conversion", "")),
-        )
-        rows.append(
-            {
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".submission-") as scratch:
+        staged = Path(scratch) / SUBMISSION_ASSET_DIRNAME
+        staged.mkdir()
+        rows = []
+        for spec in allowlist:
+            source_path = output_dir / spec["source_filename"]
+            destination = staged / spec["file_name"]
+            if destination.exists():
+                raise FileExistsError(f"Duplicate submission asset destination: {destination.name}")
+            benchmark_source = _copy_submission_asset(source_path, destination, spec)
+            if benchmark_source == "cohort_overlap":
+                spec["intended_caption"] = (
+                    "Cohort-overlap benchmark denominators, agreement, class-specific F1 and defined bootstrap draws."
+                )
+            rows.append({
                 **spec,
-                "copied_relative_path": f"{SUBMISSION_ASSET_DIRNAME}/{destination_path.name}",
+                "copied_relative_path": f"{SUBMISSION_ASSET_DIRNAME}/{destination.name}",
                 "source_relative_path": source_path.name,
-                "size_bytes": int(destination_path.stat().st_size),
-            }
-        )
+                "size_bytes": int(destination.stat().st_size),
+            })
 
-    manifest_df = pd.DataFrame(rows)
+        manifest_df = pd.DataFrame(rows)
+        manifest_df.to_csv(staged / SUBMISSION_ASSET_MANIFEST_FILENAME, index=False)
+        validate_submission_asset_bundle(staged, manifest_df)
+        previous = Path(scratch) / "previous"
+        if bundle_dir.exists():
+            bundle_dir.rename(previous)
+        try:
+            staged.rename(bundle_dir)
+        except BaseException:
+            if previous.exists():
+                previous.rename(bundle_dir)
+            raise
+
     manifest_path = bundle_dir / SUBMISSION_ASSET_MANIFEST_FILENAME
-    manifest_df.to_csv(manifest_path, index=False)
-
-    missing_optional_df = pd.DataFrame(
-        missing_optional_rows,
-        columns=["source_filename", "producer_stage", "expected_results_dir", "reason"],
-    )
-    missing_optional_path = ANALYSIS_QA_DIR / SUBMISSION_OPTIONAL_MISSING_FILENAME
-    if missing_optional_df.empty:
-        quiet_unlink(missing_optional_path, verbose=VERBOSE_RENDER)
-        analysis_export_registry.pop("submission_asset_optional_missing", None)
-        missing_optional_path_or_none: Path | None = None
-    else:
-        ANALYSIS_QA_DIR.mkdir(parents=True, exist_ok=True)
-        missing_optional_df.to_csv(missing_optional_path, index=False)
-        missing_optional_path_or_none = missing_optional_path
-
-    validate_submission_asset_bundle(bundle_dir, manifest_df, missing_optional_df)
-
+    quiet_unlink(ANALYSIS_QA_DIR / "submission_asset_optional_missing.csv", verbose=VERBOSE_RENDER)
     register_export(
         key="submission_assets_dir",
         output_path=bundle_dir,
@@ -5080,16 +5070,7 @@ def build_submission_asset_bundle(
         scope="submission",
         formats=["csv"],
     )
-    if missing_optional_path_or_none is not None:
-        register_export(
-            key="submission_asset_optional_missing",
-            output_path=missing_optional_path_or_none,
-            builder="build_submission_asset_bundle",
-            artifact_kind="qa",
-            scope="qa",
-            formats=["csv"],
-        )
-    return bundle_dir, manifest_path, manifest_df, missing_optional_path_or_none, missing_optional_df
+    return bundle_dir, manifest_path, manifest_df
 
 
 def build_submission_manifest(
@@ -9314,17 +9295,9 @@ Package only the manuscript and cited-supplement assets needed for journal submi
 
 ```{python}
 #| label: hypercap-cc-nlp-analysis-cell-011e
-(
-    submission_assets_dir,
-    submission_asset_manifest_path,
-    submission_asset_manifest,
-    submission_asset_optional_missing_path,
-    submission_asset_optional_missing,
-) = build_submission_asset_bundle(OUTPUT_DIR)
+submission_assets_dir, submission_asset_manifest_path, submission_asset_manifest = build_submission_asset_bundle(OUTPUT_DIR)
 note_export(submission_assets_dir)
 note_export(submission_asset_manifest_path)
-if submission_asset_optional_missing_path is not None:
-    note_export(submission_asset_optional_missing_path)
 submission_manifest = build_submission_manifest(
     submission_asset_manifest,
     figure_denominator_map=figure_denominator_map,
@@ -9362,8 +9335,6 @@ note_export(submission_manifest_csv_path)
 note_export(outputs_readme_path)
 display(submission_asset_manifest)
 display(submission_manifest)
-if not submission_asset_optional_missing.empty:
-    display(submission_asset_optional_missing)
 ```
 
 ## Export Verification

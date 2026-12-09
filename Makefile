@@ -105,9 +105,10 @@ quarto-chart-review: r-packages
 
 quarto-pipeline: quarto-cohort quarto-classifier quarto-rater quarto-analysis
 
-quarto-pipeline-audit: lint test
-	@test -n "$(ACCEPTED_SNAPSHOT_ROOT)" && test -d "$(ACCEPTED_SNAPSHOT_ROOT)" || (echo "Set ACCEPTED_SNAPSHOT_ROOT to the preserved August snapshot directory." >&2; exit 1)
-	@test "$$(cd "$(ACCEPTED_SNAPSHOT_ROOT)" && pwd -P)" != "$$(pwd -P)" || (echo "Run the pipeline audit in a separate checkout from the accepted snapshot." >&2; exit 1)
-	@test "$(RESULTS_DATE)" != "2026-08-25" && test ! -e "$(RESULTS_DIR)" || (echo "Choose a fresh RESULTS_DATE with an unused results directory." >&2; exit 1)
+quarto-pipeline-audit: export RESULTS_DATE := $(RESULTS_DATE)
+quarto-pipeline-audit: export RESULTS_DIR := $(RESULTS_DIR)
+quarto-pipeline-audit:
+	uv run python scripts/run_pipeline_audit.py --check-destinations
+	$(MAKE) lint test
 	$(MAKE) numbers-check-live RESULTS_DATE=2026-08-25 RESULTS_DIR="$(ACCEPTED_SNAPSHOT_ROOT)/Results/2026-08-25" NUMERIC_QA_DIR="$(ACCEPTED_SNAPSHOT_ROOT)/artifacts/qa"
 	uv run python scripts/run_pipeline_audit.py --baseline "$(BASELINE)" --strictness fail_on_key_anomalies
